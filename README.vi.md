@@ -2,35 +2,22 @@
 
 # Fruitter
 
-**Fruitter** là công cụ dịch ngược và khử làm rối mã nguồn tĩnh (static deobfuscator & decompiler) viết hoàn toàn bằng Rust cho các Flutter AOT snapshot (Android ARM64), đóng gói thành một tệp nhị phân CLI duy nhất (`fruitter`).
+Tool decompile & khử obfuscate tĩnh viết bằng Rust cho Flutter AOT snapshot (Android ARM64), build ra đúng 1 file CLI (`fruitter`).
 
----
+## Fruitter làm được gì
 
-## Tính năng chính
+- **Đọc trực tiếp `libapp.so` (`--elf`)**: Giải mã thẳng Dart AOT snapshot cho **Dart 3.11.0** và **Dart 3.6.2**, xử lý được cả file ELF dump từ RAM bị mất section header (fallback sang đọc program header `PT_LOAD`). Gặp snapshot digest lạ sẽ báo lỗi rõ ràng thay vì đoán bừa.
+- **Đọc đầu vào bổ trợ (tùy chọn)**: Nhận thư mục dump của Blutter (`--blutter`), file `objects.json` của Jadart (`--jadart`), hoặc map từ `--save-obfuscation-map` của Dart (`--symbols`) nếu có.
+- **Lift ARM64 & khử obfuscate nhiều lượt**: Nâng các idiom của Dart AOT (dispatch table, switchable call, cấp phát TLAB, thanh ghi null/write-barrier/compressed-pointer) lên LIR → CFG/SSA/MIR; chuẩn hóa ABI (mem2reg, copy propagation), đối chiếu chữ ký mờ (`SignatureDb`), khôi phục qua JSON key & anchor, suy luận kiểu và đặt lại tên xác định.
+- **Xuất pseudo-Dart kèm bộ kiểm chứng**: Sinh mã giả Dart tuyến tính (`linear/`, dùng `goto`) và mã giả có cấu trúc (`hir/`), có verifier kiểm tra lại ở các tầng SSA, MIR và HIR.
 
-- **Đa dạng Frontend đầu vào**:
-  - **Native ELF (`--elf <libapp.so>`)**: Giải mã trực tiếp Dart AOT snapshot cho các phiên bản được hỗ trợ (`Dart 3.11.0`, `Dart 3.6.2`), bao gồm cả các tệp ELF dump từ bộ nhớ bị thiếu section header (thông qua fallback đọc program header `PT_LOAD`). Các snapshot digest chưa được hỗ trợ sẽ báo lỗi rõ ràng kèm thông tin chẩn đoán thay vì đoán mò.
-  - **Blutter Dump (`--blutter <dir>`)**: Đọc thư mục đầu ra của Blutter (`pp.txt`, `objs.txt` và `asm/`).
-  - **Jadart Hybrid Reconciler (`--jadart <dir>`)**: Kết hợp thêm metadata từ tệp `objects.json` do Jadart xuất ra.
-  - **Flutter Obfuscation Map (`--symbols <map.json>`)**: Kết hợp tệp JSON từ `--save-obfuscation-map` của Dart khi có sẵn.
-- **Quy trình nâng IR, khử làm rối & kiểm chứng**:
-  - **ARM64 Dart AOT Lifter**: Nâng các mẫu đặc trưng của Dart AOT (dispatch table, switchable call, cấp phát TLAB, thanh ghi null/write-barrier/compressed-pointer) sang LIR/CFG/SSA/MIR.
-  - **Chuẩn hóa ABI & Khử làm rối đa lượt**: Chuẩn hóa mem2reg/copy-propagation, đối chiếu dấu vân tay mờ (`SignatureDb`), khôi phục JSON selector và anchor, suy luận kiểu trên lưới hữu hạn (finite-lattice), và đổi tên xác định (deterministic).
-  - **Xuất mã giả Dart tuyến tính & có cấu trúc**: Xuất mã giả Dart tuyến tính (`linear/`, dùng `goto`) và mã giả Dart có cấu trúc HIR (`hir/`), kèm bộ kiểm chứng (verifier) tích hợp cho SSA, MIR và HIR.
+## Cài đặt & Build
 
----
+Cần chuẩn bị:
+- **Rust 1.85+** (workspace dùng Rust `edition = "2024"`).
+- **Trình biên dịch C** để build `capstone` và `mimalloc` đi kèm: Visual Studio Build Tools (MSVC C++) hoặc MinGW trên Windows; `gcc`/`clang` (`build-essential`) trên Linux; Xcode Command Line Tools (`xcode-select --install`) trên macOS.
 
-## Yêu cầu hệ thống & Hướng dẫn Build
-
-### Yêu cầu trước khi build
-
-- **Rust toolchain 1.85+** (sử dụng Rust `edition = "2024"`).
-- **Trình biên dịch C** (cần để biên dịch các thư viện `capstone` và `mimalloc` đi kèm):
-  - **Windows**: Visual Studio Build Tools (MSVC C++ workload) hoặc MinGW.
-  - **Linux**: `gcc` hoặc `clang` (`build-essential`).
-  - **macOS**: Xcode Command Line Tools (`xcode-select --install`).
-
-### Biên dịch từ mã nguồn
+Clone và build bản release:
 
 ```bash
 git clone https://github.com/4zum4/fruitter.git
@@ -38,11 +25,9 @@ cd fruitter
 cargo build --workspace --release
 ```
 
-Tệp thực thi sau khi build nằm tại:
-- Linux / macOS: `target/release/fruitter`
-- Windows: `target\release\fruitter.exe`
+File chạy sau khi build nằm ở `target/release/fruitter` (trên Windows là `target\release\fruitter.exe`).
 
-### Kiểm tra chất lượng mã & chạy test
+Chạy kiểm tra format, clippy và test:
 
 ```bash
 cargo fmt --all -- --check
@@ -50,165 +35,140 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`cargo test --workspace` chạy trực tiếp ngay sau khi clone nhờ các fixture tổng hợp đi kèm trong `testdata/` (các bài test tích hợp dùng binary thật sẽ tự động bỏ qua nếu không có tệp APK/ELF cục bộ).
+`cargo test --workspace` chạy được luôn sau khi clone bằng các fixture mẫu trong `testdata/` (các bài test nặng dùng binary thật sẽ tự động bỏ qua nếu máy bạn chưa có sẵn file APK/ELF).
 
----
+## Cách sử dụng
 
-## Hướng dẫn sử dụng
+Ngoại trừ `sigmerge` và `eval`, các lệnh bên dưới đều nhận `--elf <libapp.so>` hoặc `--blutter <dir>` làm đầu vào chính (chọn một trong hai).
 
-Tất cả các lệnh con đều nhận `--elf <libapp.so>` hoặc `--blutter <dir>` (chỉ chọn một trong hai) làm đầu vào snapshot chính, ngoại trừ `sigmerge` và `eval`.
+### Có cần tải thêm Blutter hay Jadart không?
 
-### Chế độ chạy độc lập & Phiên bản Dart hỗ trợ
+**Không.** `fruitter` chạy độc lập hoàn toàn với cờ `--elf`.
 
-`fruitter` là một tệp thực thi độc lập — bạn **không cần cài đặt Blutter hay Jadart** để phân tích `libapp.so` qua `--elf`.
+- **Hỗ trợ sẵn qua `--elf`**: Hiện tại build sẵn dialect cho **Dart 3.11.0** và **Dart 3.6.2**. Với hai phiên bản này, chỉ cần trỏ thẳng `--elf` vào `libapp.so` là chạy.
+- **Khi nào mới cần Blutter (`--blutter` — tùy chọn)**: Chỉ khi bạn gặp `libapp.so` thuộc phiên bản Dart khác chưa có dialect native trong `fruitter` (khi đó `--elf` sẽ báo lỗi unsupported digest). Lúc này mới cần dùng Blutter dump ra `pp.txt`, `objs.txt`, `asm/` rồi đưa thư mục đó vào `--blutter`.
+- **Khi nào mới cần Jadart (`--jadart` — tùy chọn)**: Chỉ khi bạn đã chạy Jadart sẵn và muốn ghép thêm metadata trong `objects.json` vào kết quả; không dùng thì bỏ qua cờ này.
 
-- **Hỗ trợ giải mã native `--elf` có sẵn**: Hiện tại hỗ trợ sẵn **Dart 3.11.0** và **Dart 3.6.2**.
-- **Khi nào mới cần Blutter (`--blutter` — tùy chọn)**: Chỉ khi bạn gặp `libapp.so` thuộc phiên bản Dart khác chưa có dialect native trong `fruitter` (lúc đó `--elf` sẽ báo lỗi unsupported digest). Khi ấy bạn mới cần dùng Blutter dump ra `pp.txt`, `objs.txt`, `asm/` rồi truyền thư mục đó vào `--blutter`.
-- **Khi nào mới cần Jadart (`--jadart` — tùy chọn)**: Chỉ khi bạn đã chạy Jadart sẵn và muốn ghép thêm metadata trong `objects.json` vào kết quả của `fruitter`; không dùng thì bỏ qua cờ này.
-
-### 1. `analyze` — Khử làm rối và dịch ngược snapshot
-
-Phân tích trực tiếp tệp `libapp.so` hoặc thư mục dump của Blutter:
+### 1. `analyze` — Khử obfuscate và decompile snapshot
 
 ```bash
-# Phân tích black-box (khuyên dùng khi bạn chỉ có libapp.so trích xuất từ APK)
+# Phân tích black-box (khi bạn chỉ có libapp.so trích ra từ APK)
 fruitter analyze --elf path/to/libapp.so --out out/ --emit map,linear,structured
 
-# Phân tích black-box kết hợp cơ sở dữ liệu chữ ký (tăng độ phủ khôi phục SDK/package bên thứ ba)
+# Phân tích black-box kèm signature corpus DB (tăng tỷ lệ nhận diện Dart SDK / package bên thứ ba)
 fruitter analyze --elf path/to/libapp.so --sig-db corpus.json --out out/ --emit map,linear,structured
 
-# Phân tích black-box từ thư mục dump của Blutter
+# Dùng dump Blutter (khi snapshot thuộc phiên bản Dart chưa hỗ trợ --elf)
 fruitter analyze --blutter path/to/obf_blutter_dir --sig-db corpus.json --out out/ --emit map,linear,structured
 
-# Tùy chọn nâng cao / gray-box (chỉ dùng khi bạn có sẵn dữ liệu Jadart và/hoặc obfuscation map lúc build)
+# Gray-box / kết hợp thêm (chỉ dùng nếu có sẵn output Jadart hoặc obfuscation map lúc build)
 fruitter analyze --elf path/to/libapp.so --jadart path/to/jadart_dir --symbols flutter_obfuscation_map.json --out out/
 ```
 
-> **Lưu ý khi phân tích black-box**: Nếu bạn chỉ trích xuất `libapp.so` từ APK phát hành, **bạn không cần truyền `--symbols` hay `--jadart`** — chỉ cần chạy `fruitter analyze --elf path/to/libapp.so --out out/ --emit map,linear,structured` (có thể kèm `--sig-db` nếu có).
->
-> Tệp `flutter_obfuscation_map.json` **không** nằm trong APK phát hành; nó chỉ được trình biên dịch Dart tạo ra tại thời điểm build (`--extra-gen-snapshot-options=--obfuscate,--save-obfuscation-map=<path>`) dưới dạng mảng JSON phẳng `[tên_gốc, tên_đã_obfuscate, ...]` và chỉ dùng cho trường hợp audit nội bộ (gray-box) hoặc đo kiểm (`eval`).
+> **Lưu ý cho trường hợp black-box**: Nếu chỉ giải nén `libapp.so` từ APK phát hành, bạn **không cần** truyền `--symbols` hay `--jadart`. File `flutter_obfuscation_map.json` không có trong APK; nó chỉ được `gen_snapshot` xuất ra lúc build khi dev bật `--extra-gen-snapshot-options=--obfuscate,--save-obfuscation-map=<path>` (dạng mảng JSON phẳng `[original, obfuscated, ...]`), nên chỉ dùng khi audit nội bộ (gray-box) hoặc đo độ chính xác (`eval`).
 
-**Các tham số**:
-- `--elf <path>`: Đường dẫn tệp `libapp.so` (Dart AOT snapshot).
-- `--blutter <dir>`: Thư mục đầu ra của Blutter (`pp.txt`, `objs.txt`, `asm/`).
-- `--out <dir>`: Thư mục lưu kết quả đầu ra.
-- `--jadart <dir>`: (Tùy chọn) Thư mục chứa `objects.json` của Jadart để đối chiếu kết hợp.
-- `--sig-db <file>`: (Tùy chọn) Tệp JSON `SignatureDb` tạo bởi `siggen` / `sigmerge`.
-- `--symbols <file>`: (Tùy chọn) Tệp JSON `--save-obfuscation-map` sinh lúc build của Dart (chỉ dùng cho audit gray-box; không có trong APK phát hành).
-- `--emit <list>`: Danh sách đầu ra cách nhau bởi dấu phẩy: `map`, `linear`, `structured` (mặc định: `map,linear`).
+Các cờ chính:
+- `--elf <path>`: Đường dẫn tới `libapp.so`.
+- `--blutter <dir>`: Thư mục output của Blutter (`pp.txt`, `objs.txt`, `asm/`).
+- `--out <dir>`: Thư mục lưu kết quả.
+- `--jadart <dir>`: (Tùy chọn) Thư mục chứa `objects.json` của Jadart.
+- `--sig-db <file>`: (Tùy chọn) File `SignatureDb` JSON tạo bằng `siggen` / `sigmerge`.
+- `--symbols <file>`: (Tùy chọn) File JSON từ `--save-obfuscation-map` của Dart (gray-box / audit nội bộ).
+- `--emit <list>`: Chọn đầu ra cần xuất, cách nhau bằng dấu phẩy: `map`, `linear`, `structured` (mặc định: `map,linear`).
 - `--min-score <float>`: Ngưỡng điểm khớp tối thiểu (mặc định: `0.75`).
-- `--min-json-keys <usize>`: Số khóa JSON tối thiểu cho bước khôi phục selector (mặc định: `3`).
-- `--allow-sig-version-mismatch`: Cho phép dùng `SignatureDb` khác phiên bản Dart / chế độ con trỏ (áp dụng hệ số phạt điểm `0.80x` ở Pass 2).
+- `--min-json-keys <usize>`: Số JSON key tối thiểu để khôi phục selector (mặc định: `3`).
+- `--allow-sig-version-mismatch`: Cho phép dùng `SignatureDb` lệch phiên bản Dart / pointer mode (nhân hệ số phạt `0.80x` ở Pass 2).
 
-**Tệp đầu ra** (trong `--out <dir>`):
-- `symbol_map.json`: Bảng ánh xạ tên hàm/trường kèm nguồn gốc (`provenance`) và điểm tin cậy.
-- `report.json`: Thống kê phân tích, tỷ lệ opaque, số hàm được đổi tên và kết quả kiểm chứng.
-- `linear/`: `manifest.json` và các tệp mã giả Dart tuyến tính (`.dart`).
-- `hir/`: `manifest.json` và các tệp mã giả Dart có cấu trúc (`*.hir.dart`) khi bật `structured` trong `--emit`.
+Kết quả xuất ra trong `--out <dir>`:
+- `symbol_map.json`: Bảng ánh xạ tên hàm/field kèm provenance và điểm tin cậy.
+- `report.json`: Thống kê số hàm, tỷ lệ opaque, số symbol đổi tên được và lỗi verifier (nếu có).
+- `linear/`: `manifest.json` và các file pseudo-Dart tuyến tính (`.dart`).
+- `hir/`: `manifest.json` và các file pseudo-Dart có cấu trúc (`*.hir.dart`) khi `--emit` có `structured`.
 
-### 2. `inspect` — Kiểm tra một hàm cụ thể qua từng tầng IR
+### 2. `inspect` — Soi một hàm cụ thể qua từng tầng IR
 
-Kiểm tra hàm theo địa chỉ (`0x...` hoặc thập phân) hoặc một phần tên hàm:
+Tìm theo địa chỉ (`0x...` hoặc thập phân) hoặc một đoạn tên hàm:
 
 ```bash
 fruitter inspect --elf path/to/libapp.so --func 0x1000 --stage hir
 fruitter inspect --blutter path/to/blutter_dir --func fromJson --stage linear
 ```
 
-**Các tham số**:
 - `--elf <path>` / `--blutter <dir>`: Nguồn snapshot.
-- `--func <addr_or_name>`: Địa chỉ hàm (hex/thập phân) hoặc đoạn tên hàm.
-- `--stage <stage>`: Tầng IR muốn xem: `lir`, `mir`, `linear`, hoặc `hir` (mặc định: `lir`).
+- `--func <addr_or_name>`: Địa chỉ hoặc chuỗi con tên hàm.
+- `--stage <stage>`: Tầng muốn in: `lir`, `mir`, `linear`, hoặc `hir` (mặc định: `lir`).
 
-### 3. `siggen` — Tạo cơ sở dữ liệu chữ ký (Signature DB)
-
-Tạo tệp `SignatureDb` từ một tệp `libapp.so` hoặc thư mục Blutter chưa làm rối:
+### 3. `siggen` — Tạo Signature DB từ bản build không obfuscate
 
 ```bash
 fruitter siggen --elf path/to/plain_libapp.so --out sigs.json --dart-version 3.11.0 --arch android-arm64
 ```
 
-**Các tham số**:
-- `--elf <path>` / `--blutter <dir>`: Nguồn snapshot chưa obfuscate.
-- `--out <file>`: Đường dẫn tệp JSON `SignatureDb` đầu ra.
+- `--elf <path>` / `--blutter <dir>`: Bản snapshot chưa obfuscate.
+- `--out <file>`: Đường dẫn file JSON đầu ra.
 - `--dart-version <str>`, `--snapshot-hash <str>`, `--arch <str>` (mặc định: `android-arm64`).
 
 ### 4. `sigmerge` — Gộp nhiều Signature DB thành một corpus
-
-Gộp nhiều tệp `SignatureDb` thành một cơ sở dữ liệu corpus khóa theo phiên bản:
 
 ```bash
 fruitter sigmerge --in app1_sigs.json --in app2_sigs.json --out corpus.json
 ```
 
-**Các tham số**:
-- `--in <file>`: Tệp `SignatureDb` đầu vào (lặp lại cờ này cho mỗi tệp).
-- `--out <file>`: Tệp DB sau khi gộp.
-- `--packages-only <bool>`: Chỉ giữ chữ ký thuộc `dart:` / `package:` (mặc định: `true`).
-- `--exclude-package <name>`: Loại trừ package khỏi corpus (lặp lại cho mỗi package).
+- `--in <file>`: File `SignatureDb` đầu vào (lặp lại cờ cho mỗi file).
+- `--out <file>`: File DB sau khi gộp.
+- `--packages-only <bool>`: Chỉ giữ signature thuộc `dart:` / `package:` (mặc định: `true`).
+- `--exclude-package <name>`: Loại bớt package khỏi corpus (lặp lại cho mỗi package).
 
-### 5. `audit-gaps` — Đo lường khoảng trống nâng IR & dựng cấu trúc
-
-Thống kê top mẫu `OpaqueAsm`, `UnresolvedRegister`, nhánh fallback `goto`, và tùy chọn chạy kiểm chứng SSA/MIR/HIR trên toàn bộ hàm:
+### 5. `audit-gaps` — Thống kê phần chưa lift / dựng cấu trúc hết
 
 ```bash
 fruitter audit-gaps --elf path/to/libapp.so --verify --top 20 --out gaps.json
 ```
 
-**Các tham số**:
 - `--elf <path>` / `--blutter <dir>`: Nguồn snapshot.
-- `--top <usize>`: Số mẫu top cần liệt kê cho mỗi nhóm (mặc định: `20`).
-- `--verify`: Chạy kiểm chứng SSA/MIR/HIR trên toàn bộ hàm.
-- `--out <file>`: (Tùy chọn) Lưu kết quả ra tệp JSON.
+- `--top <usize>`: Số mẫu `OpaqueAsm`, `UnresolvedRegister` và nhánh `goto` fallback đứng đầu (mặc định: `20`).
+- `--verify`: Chạy luôn SSA/MIR/HIR verifier trên toàn bộ hàm.
+- `--out <file>`: (Tùy chọn) Xuất báo cáo ra JSON.
 
-### 6. `eval` — Đánh giá độ chính xác khử làm rối
+### 6. `eval` — Chấm điểm độ chính xác khử obfuscate
 
-So sánh `symbol_map.json` với bản build không làm rối (ground truth) hoặc với tệp obfuscation map của Dart:
+So sánh `symbol_map.json` với bản build không obfuscate hoặc file obfuscation map gốc:
 
 ```bash
 fruitter eval --obf-map out/symbol_map.json --ground-truth path/to/plain_libapp.so --obfuscation-map flutter_obfuscation_map.json --out out/eval.json
 ```
 
-**Các tham số**:
-- `--obf-map <file>`: Đường dẫn tới `symbol_map.json` do `analyze` tạo ra.
-- `--ground-truth <path>`: Thư mục Blutter không obfuscate hoặc tệp `libapp.so` gốc.
-- `--obfuscation-map <file>`: (Tùy chọn) Tệp JSON `--save-obfuscation-map` để ghép cặp chính xác theo tên gốc đã obfuscate.
-- `--out <file>`: (Tùy chọn) Đường dẫn tệp báo cáo JSON (mặc định là `eval.json` cạnh `--obf-map`).
+- `--obf-map <file>`: File `symbol_map.json` từ bước `analyze`.
+- `--ground-truth <path>`: Thư mục Blutter không obfuscate hoặc file `libapp.so` gốc.
+- `--obfuscation-map <file>`: (Tùy chọn) File `--save-obfuscation-map` để đối chiếu đúng từng cặp tên.
+- `--out <file>`: (Tùy chọn) File JSON kết quả (mặc định lưu thành `eval.json` cùng thư mục `--obf-map`).
 
----
+## Cấu trúc các crate
 
-## Kiến trúc workspace (Các Crate)
-
-| Crate | Vai trò |
+| Crate | Phụ trách |
 |---|---|
-| `fruitter-core` | Định danh có thứ tự, provenance, mô hình snapshot, LIR/MIR, type lattice, CFG/SSA, verifier, trình quản lý pass xác định |
-| `fruitter-frontend` | Bộ giải mã Native ELF / Dart AOT snapshot (`Dart 3.11.0`, `Dart 3.6.2`), parser Blutter, parser Flutter obfuscation-map, adapter Jadart, hybrid reconciler |
-| `fruitter-lifter` | Bộ nâng đặc trưng ARM64 Dart AOT (dispatch table, switchable call, TLAB, thanh ghi null/write-barrier/compressed-pointer) |
-| `fruitter-deobf` | Bộ phân loại, chuẩn hóa ABI, Signature DB mờ, khôi phục JSON selector & anchor, suy luận kiểu finite-lattice, đổi tên xác định, ghép cặp hàm |
-| `fruitter-emit` | Xuất symbol map, report, thống kê gap, bộ phát mã giả Dart tuyến tính (`goto`), bộ dựng cấu trúc HIR & verifier |
-| `fruitter-cli` | Công cụ dòng lệnh (`analyze`, `inspect`, `siggen`, `sigmerge`, `audit-gaps`, `eval`) |
+| `fruitter-core` | ID ổn định, provenance, snapshot model, LIR/MIR, type lattice, CFG/SSA, verifier, pass manager |
+| `fruitter-frontend` | Decoder Native ELF / Dart AOT (`Dart 3.11.0`, `Dart 3.6.2`), parser Blutter, parser obfuscation map, adapter Jadart, hybrid reconciler |
+| `fruitter-lifter` | Lifter ARM64 Dart AOT (dispatch table, switchable call, TLAB, thanh ghi null/write-barrier/compressed-pointer) |
+| `fruitter-deobf` | Classifier, chuẩn hóa ABI, Signature DB mờ, khôi phục JSON selector & anchor, type inference, rename resolver, function pairing |
+| `fruitter-emit` | Xuất `symbol_map.json`, `report.json`, `audit-gaps`, pseudo-Dart tuyến tính (`goto`), structurer HIR & verifier |
+| `fruitter-cli` | Binary CLI (`analyze`, `inspect`, `siggen`, `sigmerge`, `audit-gaps`, `eval`) |
 
----
+## Miễn trừ trách nhiệm
 
-## Tuyên bố miễn trừ trách nhiệm (Disclaimer)
+Fruitter được tạo ra phục vụ **học tập, nghiên cứu bảo mật, phân tích mã độc và pentest/audit được cấp phép**.
 
-> **LƯU Ý QUAN TRỌNG**: Fruitter được phát triển **chỉ nhằm mục đích giáo dục, nghiên cứu bảo mật phòng thủ, phân tích mã độc và kiểm thử/đánh giá bảo mật được ủy quyền hợp pháp**.
->
-> - Chỉ sử dụng công cụ này đối với các tệp nhị phân, ứng dụng hoặc hệ thống thuộc quyền sở hữu của bạn hoặc bạn đã được **cấp phép rõ ràng bằng văn bản** để phân tích.
-> - Người dùng tự chịu hoàn toàn trách nhiệm trong việc tuân thủ pháp luật hiện hành, các quy định địa phương/quốc tế và điều khoản dịch vụ liên quan.
-> - Phần mềm được cung cấp theo nguyên trạng (**"AS IS"**), không kèm bất kỳ bảo đảm nào dù rõ ràng hay ngụ ý. Tác giả và những người đóng góp không chịu trách nhiệm pháp lý đối với mọi hành vi lạm dụng, thiệt hại hoặc hệ quả pháp lý phát sinh từ việc sử dụng công cụ này.
+- Chỉ phân tích các ứng dụng, file nhị phân thuộc quyền sở hữu của bạn hoặc có **văn bản cho phép rõ ràng** từ chủ sở hữu.
+- Bạn tự chịu hoàn toàn trách nhiệm trong việc tuân thủ pháp luật và các điều khoản liên quan tại nơi mình sử dụng công cụ.
+- Phần mềm được cung cấp nguyên trạng (**"AS IS"**), không kèm bất kỳ bảo đảm nào. Tác giả và người đóng góp không chịu trách nhiệm đối với mọi hành vi sử dụng sai mục đích hay thiệt hại phát sinh.
 
----
+## Credit
 
-## Ghi công (Credits & Acknowledgements)
+Dự án này học hỏi và kế thừa rất nhiều từ cộng đồng dịch ngược Flutter/Dart mã nguồn mở:
 
-Fruitter được xây dựng dựa trên nền tảng tri thức từ các dự án dịch ngược Flutter/Dart mã nguồn mở:
-
-- **[Blutter](https://github.com/worawit/blutter)** của Worawit — Công cụ tiên phong trong việc dịch ngược Flutter/Dart AOT. Fruitter hỗ trợ định dạng dump của Blutter (`pp.txt`, `objs.txt`, `asm/`) như một frontend chính và kế thừa các khái niệm phân tích Dart AOT từ dự án này.
-- **[Jadart](https://github.com/IR0NBYTE/Jadart)** của IR0NBYTE — Trình dịch ngược Flutter với triết lý trung thực (luôn hiển thị rõ các lệnh hoặc khoảng trống chưa mô hình hóa thay vì đoán mò) cùng định dạng trao đổi `objects.json`, là nguồn cảm hứng cho thiết kế bộ xuất mã và tính năng đối chiếu kết hợp `--jadart` của Fruitter.
-
----
+- **[Blutter](https://github.com/worawit/blutter)** (Worawit) — Công cụ tiên phong cho dịch ngược Flutter/Dart AOT. Fruitter hỗ trợ đọc thẳng định dạng dump của Blutter (`pp.txt`, `objs.txt`, `asm/`) qua `--blutter` và kế thừa nhiều khái niệm phân tích Dart AOT từ đây.
+- **[Jadart](https://github.com/IR0NBYTE/Jadart)** (IR0NBYTE) — Trình decompile Flutter với nguyên tắc hiển thị trung thực các phần chưa mô hình hóa thay vì đoán bừa, cùng định dạng `objects.json` truyền cảm hứng trực tiếp cho emitter và cơ chế `--jadart` của Fruitter.
 
 ## Giấy phép
 
-Phát hành theo giấy phép [MIT License](LICENSE).
+Phát hành theo [MIT License](LICENSE).
