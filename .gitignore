@@ -1,0 +1,34 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Large binaries, dumps, and mobile packages
+*.so
+*.apk
+*.aab
+*.ipa
+*.dump
+
+# Third-party reference clones
+/Jadart-main/
+
+# Local testdata (builds, dumps, OSS repos, outputs); keep only tiny synthetic unit-test fixtures
+/testdata/*
+!/testdata/synthetic_blutter/
+!/testdata/synthetic_plain/
+
+# Local benchmark / scratch outputs
+/bench_out/
+/out/
+*.log
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Internal AI agent plans, dev docs, and local scripts
+/implementation_plan*.md
+/docs/
+/scripts/

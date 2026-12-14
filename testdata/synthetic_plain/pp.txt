@@ -1,0 +1,13 @@
+pool heap offset: 0x1480080
+[pp+0x10] Stub: Subtype3TestCache (0x7ea294)
+[pp+0x20] String: "com.fruitter.test/bridge"
+[pp+0x28] String: "user_id"
+[pp+0x30] String: "display_name"
+[pp+0x38] String: "getProfile"
+[pp+0x40] String: "https://api.fruitter.test/v1/profile"
+[pp+0x50] TypeArguments: <void?>
+[pp+0x60] List(5) [0x1, 0x3, 0x3, 0x3, Null]
+[pp+0x70] Obj!MethodChannel@119f901 : {
+  off_8: "com.fruitter.test/bridge",
+  off_c_Obj!StandardMethodCodec@119fd81
+}

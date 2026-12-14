@@ -1,0 +1,4 @@
+Obj!MethodChannel@119f901 : {
+  off_8: "com.fruitter.test/bridge",
+  off_c_Obj!StandardMethodCodec@119fd81
+}
