@@ -63,15 +63,22 @@ Tất cả các lệnh con đều nhận `--elf <libapp.so>` hoặc `--blutter <
 Phân tích trực tiếp tệp `libapp.so` hoặc thư mục dump của Blutter:
 
 ```bash
-# Phân tích libapp.so với đầy đủ đầu ra (symbol map, linear, structured HIR)
+# Phân tích black-box (khuyên dùng khi bạn chỉ có libapp.so trích xuất từ APK)
 fruitter analyze --elf path/to/libapp.so --out out/ --emit map,linear,structured
 
-# Phân tích dump Blutter đã obfuscate kết hợp cơ sở dữ liệu chữ ký
+# Phân tích black-box kết hợp cơ sở dữ liệu chữ ký (tăng độ phủ khôi phục SDK/package bên thứ ba)
+fruitter analyze --elf path/to/libapp.so --sig-db corpus.json --out out/ --emit map,linear,structured
+
+# Phân tích black-box từ thư mục dump của Blutter
 fruitter analyze --blutter path/to/obf_blutter_dir --sig-db corpus.json --out out/ --emit map,linear,structured
 
-# Phân tích kết hợp objects.json của Jadart và/hoặc obfuscation map của Dart
+# Tùy chọn nâng cao / gray-box (chỉ dùng khi bạn có sẵn dữ liệu Jadart và/hoặc obfuscation map lúc build)
 fruitter analyze --elf path/to/libapp.so --jadart path/to/jadart_dir --symbols flutter_obfuscation_map.json --out out/
 ```
+
+> **Lưu ý khi phân tích black-box**: Nếu bạn chỉ trích xuất `libapp.so` từ APK phát hành, **bạn không cần truyền `--symbols` hay `--jadart`** — chỉ cần chạy `fruitter analyze --elf path/to/libapp.so --out out/ --emit map,linear,structured` (có thể kèm `--sig-db` nếu có).
+>
+> Tệp `flutter_obfuscation_map.json` **không** nằm trong APK phát hành; nó chỉ được trình biên dịch Dart tạo ra tại thời điểm build (`--extra-gen-snapshot-options=--obfuscate,--save-obfuscation-map=<path>`) dưới dạng mảng JSON phẳng `[tên_gốc, tên_đã_obfuscate, ...]` và chỉ dùng cho trường hợp audit nội bộ (gray-box) hoặc đo kiểm (`eval`).
 
 **Các tham số**:
 - `--elf <path>`: Đường dẫn tệp `libapp.so` (Dart AOT snapshot).
@@ -79,7 +86,7 @@ fruitter analyze --elf path/to/libapp.so --jadart path/to/jadart_dir --symbols f
 - `--out <dir>`: Thư mục lưu kết quả đầu ra.
 - `--jadart <dir>`: (Tùy chọn) Thư mục chứa `objects.json` của Jadart để đối chiếu kết hợp.
 - `--sig-db <file>`: (Tùy chọn) Tệp JSON `SignatureDb` tạo bởi `siggen` / `sigmerge`.
-- `--symbols <file>`: (Tùy chọn) Tệp JSON `--save-obfuscation-map` của Dart làm frontend bổ sung.
+- `--symbols <file>`: (Tùy chọn) Tệp JSON `--save-obfuscation-map` sinh lúc build của Dart (chỉ dùng cho audit gray-box; không có trong APK phát hành).
 - `--emit <list>`: Danh sách đầu ra cách nhau bởi dấu phẩy: `map`, `linear`, `structured` (mặc định: `map,linear`).
 - `--min-score <float>`: Ngưỡng điểm khớp tối thiểu (mặc định: `0.75`).
 - `--min-json-keys <usize>`: Số khóa JSON tối thiểu cho bước khôi phục selector (mặc định: `3`).
