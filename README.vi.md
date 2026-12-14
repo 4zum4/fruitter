@@ -58,6 +58,14 @@ cargo test --workspace
 
 Tất cả các lệnh con đều nhận `--elf <libapp.so>` hoặc `--blutter <dir>` (chỉ chọn một trong hai) làm đầu vào snapshot chính, ngoại trừ `sigmerge` và `eval`.
 
+### Chế độ chạy độc lập & Phiên bản Dart hỗ trợ
+
+`fruitter` là một tệp thực thi độc lập — bạn **không cần cài đặt Blutter hay Jadart** để phân tích `libapp.so` qua `--elf`.
+
+- **Hỗ trợ giải mã native `--elf` có sẵn**: Hiện tại hỗ trợ sẵn **Dart 3.11.0** và **Dart 3.6.2**.
+- **Khi nào mới cần Blutter (`--blutter` — tùy chọn)**: Chỉ khi bạn gặp `libapp.so` thuộc phiên bản Dart khác chưa có dialect native trong `fruitter` (lúc đó `--elf` sẽ báo lỗi unsupported digest). Khi ấy bạn mới cần dùng Blutter dump ra `pp.txt`, `objs.txt`, `asm/` rồi truyền thư mục đó vào `--blutter`.
+- **Khi nào mới cần Jadart (`--jadart` — tùy chọn)**: Chỉ khi bạn đã chạy Jadart sẵn và muốn ghép thêm metadata trong `objects.json` vào kết quả của `fruitter`; không dùng thì bỏ qua cờ này.
+
 ### 1. `analyze` — Khử làm rối và dịch ngược snapshot
 
 Phân tích trực tiếp tệp `libapp.so` hoặc thư mục dump của Blutter:

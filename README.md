@@ -58,6 +58,14 @@ cargo test --workspace
 
 All subcommands accept either `--elf <libapp.so>` or `--blutter <dir>` (mutually exclusive) as the primary snapshot input, except `sigmerge` and `eval`.
 
+### Standalone Mode & Supported Dart Versions
+
+`fruitter` is a standalone binary — you do **not** need Blutter or Jadart installed to analyze `libapp.so` via `--elf`.
+
+- **Built-in native `--elf` support**: Currently supports **Dart 3.11.0** and **Dart 3.6.2** out of the box.
+- **When you need Blutter (`--blutter` — optional)**: Only when `libapp.so` uses another Dart version that does not yet have a native dialect in `fruitter` (in which case `--elf` will report an unsupported digest error). In that case, dump `pp.txt`, `objs.txt`, and `asm/` with Blutter first and pass that directory to `--blutter`.
+- **When you need Jadart (`--jadart` — optional)**: Only if you already ran Jadart and want to merge its `objects.json` metadata into `fruitter`'s analysis; otherwise simply omit `--jadart`.
+
 ### 1. `analyze` — Deobfuscate and Decompile a Snapshot
 
 Analyze a native `libapp.so` or a Blutter dump directory:
