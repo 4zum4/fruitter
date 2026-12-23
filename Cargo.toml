@@ -7,6 +7,19 @@ members = [
     "crates/fruitter-deobf",
     "crates/fruitter-emit",
     "crates/fruitter-cli",
+    "crates/fruitter-session",
+    "crates/fruitter-gui",
+]
+# Plan v12 Rule 21: the GUI stays out of default builds so headless
+# `cargo test`/`cargo build` never pulls eframe/OpenGL.
+default-members = [
+    "crates/fruitter-core",
+    "crates/fruitter-frontend",
+    "crates/fruitter-lifter",
+    "crates/fruitter-deobf",
+    "crates/fruitter-emit",
+    "crates/fruitter-cli",
+    "crates/fruitter-session",
 ]
 
 [workspace.package]
@@ -34,3 +47,6 @@ fruitter-frontend = { path = "crates/fruitter-frontend" }
 fruitter-lifter = { path = "crates/fruitter-lifter" }
 fruitter-deobf = { path = "crates/fruitter-deobf" }
 fruitter-emit = { path = "crates/fruitter-emit" }
+bincode = "1"
+lz4_flex = "0.11"
+crc32fast = "1"

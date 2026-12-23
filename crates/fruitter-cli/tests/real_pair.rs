@@ -180,6 +180,7 @@ fn cross_app_sdk_corpus_eval() {
     let root = root();
     if !root.join("testdata/blutter/obf2/pp.txt").exists()
         || !root.join("testdata/blutter2/obf2/pp.txt").exists()
+        || !root.join("testdata/out/sigs.json").exists()
     {
         eprintln!("skip: run scripts/run_pipeline.ps1 to generate real-pair data");
         return;

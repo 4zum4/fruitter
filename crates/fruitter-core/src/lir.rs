@@ -189,6 +189,15 @@ pub struct CallData {
     pub args_desc: Option<PoolIdx>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TernaryArithData {
+    pub op: std::sync::Arc<str>,
+    pub dst: std::sync::Arc<str>,
+    pub lhs: std::sync::Arc<str>,
+    pub rhs: std::sync::Arc<str>,
+    pub acc: std::sync::Arc<str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LirOp {
     /// Raw Blutter high-level annotation, not yet lifted.
@@ -251,6 +260,9 @@ pub enum LirOp {
         lhs: std::sync::Arc<str>,
         rhs: std::sync::Arc<str>,
     },
+    /// 4-operand fused multiply-add/sub (`madd`/`msub dst, lhs, rhs, acc`),
+    /// boxed so `size_of::<LirOp>()` does not grow.
+    TernaryArith(Box<TernaryArithData>),
     TypeArgs {
         reg: std::sync::Arc<str>,
         value: std::sync::Arc<str>,
@@ -306,11 +318,26 @@ pub enum LirOp {
     },
     Return,
     SmiTag(std::sync::Arc<str>),
-    SmiUntag(std::sync::Arc<str>),
-    BoxInt64(std::sync::Arc<str>),
-    UnboxInt64(std::sync::Arc<str>),
-    BoxDouble(std::sync::Arc<str>),
-    UnboxDouble(std::sync::Arc<str>),
+    SmiUntag {
+        reg: std::sync::Arc<str>,
+        src: std::sync::Arc<str>,
+    },
+    BoxInt64 {
+        reg: std::sync::Arc<str>,
+        src: std::sync::Arc<str>,
+    },
+    UnboxInt64 {
+        reg: std::sync::Arc<str>,
+        src: std::sync::Arc<str>,
+    },
+    BoxDouble {
+        reg: std::sync::Arc<str>,
+        src: std::sync::Arc<str>,
+    },
+    UnboxDouble {
+        reg: std::sync::Arc<str>,
+        src: std::sync::Arc<str>,
+    },
     WriteBarrier,
     NullCheck(String),
     LoadStaticField {
@@ -343,13 +370,45 @@ pub enum LirOp {
 /// repeat massively across a snapshot's millions of instructions;
 /// sharing one allocation per distinct text cuts retained model size
 /// by roughly a third on the 155k-function dump.
-pub(crate) fn intern_text(s: &str) -> std::sync::Arc<str> {
-    use std::collections::HashMap;
-    use std::hash::{Hash, Hasher};
-    use std::sync::{Mutex, OnceLock};
-    type InternShards = Vec<Mutex<HashMap<std::sync::Arc<str>, ()>>>;
+type InternShards = Vec<std::sync::Mutex<std::collections::HashMap<std::sync::Arc<str>, ()>>>;
+
+fn intern_shards() -> &'static InternShards {
+    use std::sync::OnceLock;
     static INTERN: OnceLock<InternShards> = OnceLock::new();
-    let shards = INTERN.get_or_init(|| (0..32).map(|_| Mutex::new(HashMap::new())).collect());
+    INTERN.get_or_init(|| {
+        (0..32)
+            .map(|_| std::sync::Mutex::new(Default::default()))
+            .collect()
+    })
+}
+
+/// Number of interned texts currently retained (diagnostics, Plan v12 F12).
+pub fn intern_table_len() -> usize {
+    intern_shards()
+        .iter()
+        .map(|shard| shard.lock().unwrap().len())
+        .sum()
+}
+
+/// Drop interned texts whose only remaining owner is the interner itself
+/// (Plan v12, Rule 23): call after the old `SnapshotModel` has been dropped
+/// (ideally on a background thread) when swapping binaries in a long-lived
+/// GUI process. Returns the number of entries evicted. Live snapshots keep
+/// their texts (`Arc::strong_count > 1`) untouched.
+pub fn prune_interned_text() -> usize {
+    let mut evicted = 0usize;
+    for shard in intern_shards() {
+        let mut map = shard.lock().unwrap();
+        let before = map.len();
+        map.retain(|arc, _| std::sync::Arc::strong_count(arc) > 1);
+        evicted += before - map.len();
+    }
+    evicted
+}
+
+pub(crate) fn intern_text(s: &str) -> std::sync::Arc<str> {
+    use std::hash::{Hash, Hasher};
+    let shards = intern_shards();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
     let shard = &shards[(h.finish() % 32) as usize];
@@ -792,6 +851,12 @@ pub fn def_use(text: &str, op: &LirOp) -> (Vec<RegOrSlot>, Vec<RegOrSlot>) {
             push_reg(&mut uses, rhs);
             push_reg(&mut defs, dst);
         }
+        LirOp::TernaryArith(t) => {
+            push_reg(&mut uses, &t.lhs);
+            push_reg(&mut uses, &t.rhs);
+            push_reg(&mut uses, &t.acc);
+            push_reg(&mut defs, &t.dst);
+        }
         LirOp::TypeArgs { reg, .. }
         | LirOp::LoadPool { reg, .. }
         | LirOp::LoadClass { reg, .. } => push_reg(&mut defs, reg),
@@ -848,14 +913,17 @@ pub fn def_use(text: &str, op: &LirOp) -> (Vec<RegOrSlot>, Vec<RegOrSlot>) {
         // Dart returns its result in r0: record the use so SSA/MIR Return
         // carries the actual returned value (needed by selector return-flow).
         LirOp::Return => push_reg(&mut uses, "r0"),
-        LirOp::SmiTag(r)
-        | LirOp::SmiUntag(r)
-        | LirOp::BoxInt64(r)
-        | LirOp::UnboxInt64(r)
-        | LirOp::BoxDouble(r)
-        | LirOp::UnboxDouble(r) => {
+        LirOp::SmiTag(r) => {
             push_reg(&mut uses, r);
             push_reg(&mut defs, r);
+        }
+        LirOp::SmiUntag { reg, src }
+        | LirOp::BoxInt64 { reg, src }
+        | LirOp::UnboxInt64 { reg, src }
+        | LirOp::BoxDouble { reg, src }
+        | LirOp::UnboxDouble { reg, src } => {
+            push_reg(&mut uses, src);
+            push_reg(&mut defs, reg);
         }
         LirOp::NullCheck(r) => {
             // NullCheck operand is the whole annotation in some forms; only
@@ -1197,6 +1265,15 @@ pub fn classify(text: &str, asm: &[String]) -> LirOp {
         let ops = operands_after_mnemonic(t);
         // Strip SIMD lane suffixes (`v2.2d` -> `v2`) so registers parse.
         let clean = |s: &str| s.split('.').next().unwrap_or(s).trim().to_owned();
+        if (op == "msub" || op == "madd") && ops.len() >= 4 {
+            return LirOp::TernaryArith(Box::new(TernaryArithData {
+                op: intern_text(&op),
+                dst: intern_text(&clean(&ops[0])),
+                lhs: intern_text(&clean(&ops[1])),
+                rhs: intern_text(&clean(&ops[2])),
+                acc: intern_text(&clean(&ops[3])),
+            }));
+        }
         return LirOp::Arithmetic {
             op: intern_text(&op),
             dst: intern_text(&ops.first().map(|s| clean(s)).unwrap_or_default()),
@@ -1549,13 +1626,22 @@ pub fn classify(text: &str, asm: &[String]) -> LirOp {
         ("BoxDoubleInstr(", 3),
         ("UnboxDoubleInstr(", 4),
     ] {
-        if after.strip_prefix(prefix).is_some() {
+        if let Some(rest) = after.strip_prefix(prefix) {
+            let inner = rest.strip_suffix(')').unwrap_or(rest).trim();
+            let src_tok = inner.split(',').next().unwrap_or("").trim();
+            let src = if src_tok.is_empty() {
+                reg.as_str()
+            } else {
+                src_tok
+            };
+            let dst = intern_text(&reg);
+            let src = intern_text(src);
             return match ctor {
-                0 => LirOp::BoxInt64(intern_text(&reg)),
-                1 => LirOp::UnboxInt64(intern_text(&reg)),
-                2 => LirOp::SmiUntag(intern_text(&reg)),
-                3 => LirOp::BoxDouble(intern_text(&reg)),
-                _ => LirOp::UnboxDouble(intern_text(&reg)),
+                0 => LirOp::BoxInt64 { reg: dst, src },
+                1 => LirOp::UnboxInt64 { reg: dst, src },
+                2 => LirOp::SmiUntag { reg: dst, src },
+                3 => LirOp::BoxDouble { reg: dst, src },
+                _ => LirOp::UnboxDouble { reg: dst, src },
             };
         }
     }
@@ -1866,7 +1952,7 @@ pub fn classify(text: &str, asm: &[String]) -> LirOp {
         // a runtime stub, otherwise a static call to the concrete target
         // (never a switchable/dynamic dispatch, which goes through blr).
         return LirOp::Call(Box::new(CallData {
-            reg: intern_text(""),
+            reg: intern_text("r0"),
             selector: intern_text(&note),
             target,
             target_name: intern_text(&note),
@@ -1900,7 +1986,11 @@ pub fn classify(text: &str, asm: &[String]) -> LirOp {
 
     // Raw ARM64 line: keep only unmistakable idioms.
     if asm.iter().any(|a| a.contains("SmiUntag")) {
-        return LirOp::SmiUntag(intern_text(&reg));
+        let r = intern_text(&reg);
+        return LirOp::SmiUntag {
+            reg: r.clone(),
+            src: r,
+        };
     }
     if asm.iter().any(|a| a.contains("SmiTag")) {
         return LirOp::SmiTag(intern_text(&reg));
@@ -1937,6 +2027,35 @@ impl PoolOffset for str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_interned_text_evicts_orphans_only() {
+        // Unique text so parallel tests cannot keep it alive.
+        let uniq = format!(
+            "prune-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let live = intern_text(&uniq);
+        let before = intern_table_len();
+        assert!(before >= 1);
+        prune_interned_text();
+        // Still referenced by `live`: must survive pruning.
+        assert!(intern_table_len() >= 1);
+        assert_eq!(&*live, uniq.as_str());
+        let contains_probe = || {
+            intern_shards()
+                .iter()
+                .any(|shard| shard.lock().unwrap().keys().any(|k| &**k == uniq.as_str()))
+        };
+        assert!(contains_probe(), "live interned text must be retained");
+        drop(live);
+        prune_interned_text();
+        assert!(!contains_probe(), "orphaned interned text must be evicted");
+    }
 
     #[test]
     fn classify_call_and_store() {
@@ -2105,5 +2224,35 @@ mod tests {
         );
         let refs = ins.pool_refs();
         assert_eq!(refs, vec![PoolIdx::new(8), PoolIdx::new(0x20)]);
+    }
+
+    #[test]
+    fn smi_untag_preserves_source_reg_and_raw_bl_defs_r0() {
+        let untag = LirInstruction::new(0x10, "r3 = LoadInt32Instr(r0)", vec![]);
+        assert_eq!(untag.defs(), vec![RegOrSlot::Reg(3)]);
+        assert_eq!(untag.uses(), vec![RegOrSlot::Reg(0)]);
+        assert!(matches!(
+            untag.op,
+            LirOp::SmiUntag { ref reg, ref src } if &**reg == "r3" && &**src == "r0"
+        ));
+
+        let call = LirInstruction::new(0x14, "bl #0x2000", vec![]);
+        assert!(call.defs().contains(&RegOrSlot::Reg(0)));
+        assert!(matches!(call.op, LirOp::Call(ref c) if &*c.reg == "r0"));
+    }
+
+    #[test]
+    fn msub_and_madd_preserve_all_four_operands() {
+        let msub = LirInstruction::new(0x10, "msub x3, x4, x2, x1", vec![]);
+        assert_eq!(msub.defs(), vec![RegOrSlot::Reg(3)]);
+        assert_eq!(
+            msub.uses(),
+            vec![RegOrSlot::Reg(4), RegOrSlot::Reg(2), RegOrSlot::Reg(1)]
+        );
+        assert!(matches!(
+            msub.op,
+            LirOp::TernaryArith(ref t)
+                if &*t.op == "msub" && &*t.dst == "x3" && &*t.lhs == "x4" && &*t.rhs == "x2" && &*t.acc == "x1"
+        ));
     }
 }

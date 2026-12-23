@@ -153,6 +153,41 @@ fruitter eval --obf-map out/symbol_map.json --ground-truth path/to/plain_libapp.
 | `fruitter-deobf` | Classifier, chuẩn hóa ABI, Signature DB mờ, khôi phục JSON selector & anchor, type inference, rename resolver, function pairing |
 | `fruitter-emit` | Xuất `symbol_map.json`, `report.json`, `audit-gaps`, pseudo-Dart tuyến tính (`goto`), structurer HIR & verifier |
 | `fruitter-cli` | Binary CLI (`analyze`, `inspect`, `siggen`, `sigmerge`, `audit-gaps`, `eval`) |
+| `fruitter-session` | Engine tương tác headless cho GUI: chỉ mục tìm kiếm/xref hợp nhất, cache tầm nhìn hàm LRU kèm bản đồ đồng bộ ASM↔HIR, lệnh đổi tên undo được, layout CFG Sugiyama, lưu trữ `.frproj.json`, deobf nhẹ streaming (nằm trong build mặc định, test headless được) |
+| `fruitter-gui` | Binary GUI desktop (`eframe`/`egui`/`egui_dock`): đồ thị CFG kiểu IDA, ASM+HIR cạnh nhau, bảng lệnh tìm kiếm, đổi tên trực tiếp. Build tùy chọn — bị loại khỏi `default-members` để CI headless không phải kéo OpenGL |
+
+## GUI Desktop (tùy chọn)
+
+Giao diện tương tác kiểu IDA trên cùng lõi phân tích — output CLI giữ nguyên từng byte dù có build GUI hay không.
+
+```bash
+cargo build -p fruitter-gui --release
+# Windows: target\release\fruitter-gui.exe [libapp.so | app.frdb | project.frproj.json | blutter-dir]
+```
+
+Tính năng:
+- **Fruitter Database (`.frdb`)**: Cơ sở dữ liệu nhị phân nén kiểu IDA (`File → Open/Save Database`, `fruitter-gui app.frdb`), mở lại tức thì không cần parse ELF hay chạy Capstone lại, chạy độc lập kể cả khi đã di chuyển/xóa `.so` gốc, giữ trọn kết quả Auto-Deobf + overlay + bookmark + vị trí cuối, lưu bất đồng bộ kèm thanh tiến trình (`Ctrl+S` lưu thẳng vào file `.frdb` đang gắn). Hỗ trợ mở trực tiếp `.frproj.json` từ dòng lệnh.
+- **Xem Code & CFG tương tác**: Thanh ngăn kéo co giãn `ASM | HIR` và `Graph | HIR` (kéo để đổi tỷ lệ, double-click để reset), 2 nút chế độ gọn (`ASM + HIR` | `Graph`) kèm bật/tắt panel HIR cạnh Graph qua chuột phải, Graph View CFG (pan/zoom, cạnh nhánh/back-edge/handler có màu, LOD, minimap), ASM + HIR/Linear Dart cạnh nhau đồng bộ 2 chiều và double-click nhảy hàm.
+- **Điều hướng, Tìm kiếm & Xrefs**: Bảng `Search Results` cố định (`Ctrl+K` / `Ctrl+Shift+F`, sắp xếp theo cột, tùy chọn phân biệt hoa/thường, tiền tố `f:` `s:` `c:` `d:` `a:`), bảng tìm kiếm nhanh (`Ctrl+P`), panel `Xrefs` theo ngữ cảnh (`X`, lịch sử `[←]`, độc lập với hàm đang mở, hiển thị đúng địa chỉ `[pp+...]` và đối chiếu bản sao ObjectPool cho chuỗi `[heap]`).
+- **Chỉnh sửa, Deobf & Xuất**: Đổi tên trực tiếp (`N`/`F2`) cho hàm/class/field/biến local kèm undo/redo, comment (`;`), bookmark (`Ctrl+D`), Auto-Deobf streaming tích hợp (không giữ bulk MIR, hủy được), lưu/nạp project (`.frproj.json`, ghi nguyên tử) và xuất `symbol_map.json`, thư mục HIR streaming bất đồng bộ (kèm tiến trình/hủy), `ida_script.py`.
+- **Tối ưu desktop**: Thoát tức thì qua `on_exit` kèm autosave tự động khi có thay đổi chưa lưu, cỡ cửa sổ mặc định `1280×740` vừa khít màn hình 1080p@125% DPI, UI chạy theo sự kiện (~0% CPU/GPU khi rảnh, `F12` hiện repaints/sec).
+
+| Phím | Hành động |
+|---|---|
+| `Space` | Chuyển `ASM + HIR` ↔ `Graph` |
+| `N` / `F2` | Đổi tên symbol/class/field/biến tại con trỏ |
+| `;` | Comment tại địa chỉ hiện tại |
+| `X` | Panel Xrefs (Direct Callers/Callees vs Selector/Pool) |
+| `G` | Nhảy tới địa chỉ/hàm |
+| `Ctrl+K` / `Ctrl+Shift+F` | Bảng kết quả tìm kiếm cố định |
+| `Ctrl+P` | Bảng tìm kiếm nhanh |
+| `Esc` / `Alt+Left` / `Alt+Right` | Lui / tới trong lịch sử điều hướng |
+| `F` | Căn đồ thị vừa màn hình |
+| `Ctrl+D` | Đánh dấu bookmark |
+| `Ctrl+Z` / `Ctrl+Y` / `Ctrl+S` | Undo / Redo / Lưu `.frdb` hoặc `.frproj.json` |
+| `F12` | Lớp phủ chẩn đoán |
+
+Biến môi trường: `FRUITTER_GUI_LOG=debug`, `FRUITTER_GRAPH_MAX_BLOCKS=<N>` (ngưỡng Scale Guard CFG, mặc định 400).
 
 ## Miễn trừ trách nhiệm
 

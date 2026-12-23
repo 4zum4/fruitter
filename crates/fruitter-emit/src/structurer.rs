@@ -3,6 +3,7 @@
 //! expression inlining, and explicit `goto` fallback only for irregular
 //! regions. Reports structured vs fallback instruction coverage.
 
+use crate::doc::HirSink;
 use fruitter_core::ids::{BlockId, ValueId};
 use fruitter_core::mir::{MirFunction, MirOp, MirTerminator};
 use fruitter_core::snapshot::SnapshotModel;
@@ -320,6 +321,10 @@ struct TryOpen {
     /// Exact pad prefix of the printed opening line, so the retraction
     /// comment keeps the original indentation.
     open_pad: String,
+    /// Line index of the printed opening line within the emission buffer
+    /// (Plan v12, Rule 24): lets line-indexed sinks retract this exact
+    /// line without shifting byte offsets on any other line.
+    open_line_idx: usize,
 }
 
 fn is_emittable_op(op: &MirOp) -> bool {
@@ -404,6 +409,9 @@ struct Emitter<'a> {
     /// block: those blocks are emitted at the parent indent but sit
     /// textually inside the previous arm's brace (depth +1).
     depth_bonus: usize,
+    /// Plan v12 GUI overlay context; `None` on the CLI path (Rule 21 —
+    /// every use is gated so CLI bytes are unchanged).
+    emit_ctx: Option<&'a crate::doc::EmitContext<'a>>,
 }
 
 impl<'a> Emitter<'a> {
@@ -413,6 +421,38 @@ impl<'a> Emitter<'a> {
             .get(&b)
             .map(|x| x.instructions.len())
             .unwrap_or(0)
+    }
+
+    fn try_ranges_touch(&self, b: BlockId) -> bool {
+        if self.try_ranges.is_empty() && self.handler_blocks.is_empty() {
+            return false;
+        }
+        if self.handler_blocks.values().any(|&h| h == b) {
+            return true;
+        }
+        let Some(block) = self.mir.blocks.get(&b) else {
+            return false;
+        };
+        if block
+            .instructions
+            .iter()
+            .any(|ins| self.catch_instr_ids.contains(&ins.id))
+        {
+            return true;
+        }
+        let base = self.mir.addr;
+        for ins in &block.instructions {
+            let Some(addr) = ins.addr else { continue };
+            let off = addr.saturating_sub(base);
+            if self
+                .try_ranges
+                .iter()
+                .any(|r| off >= r.start_pc_offset && off <= r.end_pc_offset)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Safe single-use inlining map for one block: value -> instr index in
@@ -519,8 +559,24 @@ impl<'a> Emitter<'a> {
         inline
             .keys()
             .copied()
+            // Plan v12: a user-renamed local must keep its declaration
+            // line (renaming an inlined-away value would dangle).
+            .filter(|d| !self.is_local_renamed(*d))
             .filter(|d| self.can_inline(block, inline, *d, 0, &mut cache))
             .collect()
+    }
+
+    fn is_local_renamed(&self, id: ValueId) -> bool {
+        self.emit_ctx
+            .and_then(|c| c.overlay)
+            .is_some_and(|o| o.local_name(self.mir.func_id, id).is_some())
+    }
+
+    /// Display name for a value: overlay local rename, else `v<id>`.
+    fn var_name(&self, id: ValueId) -> String {
+        self.emit_ctx
+            .and_then(|c| c.local_display(self.mir.func_id, id))
+            .unwrap_or_else(|| format!("v{}", id.get()))
     }
 
     fn expr_for(
@@ -531,6 +587,15 @@ impl<'a> Emitter<'a> {
         id: ValueId,
         depth: usize,
     ) -> String {
+        // Plan v12: overlay-renamed locals render by their user name at
+        // declaration, inline uses, branch conditions and phi edges alike
+        // (all of those funnel through `expr_for`-style closures).
+        if let Some(name) = self
+            .emit_ctx
+            .and_then(|c| c.local_display(self.mir.func_id, id))
+        {
+            return name;
+        }
         if depth > 8 {
             return format!("v{}", id.get());
         }
@@ -549,12 +614,12 @@ impl<'a> Emitter<'a> {
     /// Emit phi-to-var assignments for `target` on the edge from `pred`
     /// (Phase Q: phis become mutable vars assigned at each predecessor edge
     /// instead of raw `phi(...)` text in structured regions).
-    fn emit_phi_assignments(
+    fn emit_phi_assignments<S: HirSink>(
         &mut self,
         target: BlockId,
         pred: BlockId,
         indent: usize,
-        out: &mut String,
+        out: &mut S,
     ) {
         let pad = "  ".repeat(indent + 1);
         let Some(block) = self.mir.blocks.get(&target) else {
@@ -562,13 +627,23 @@ impl<'a> Emitter<'a> {
         };
         for phi in &block.phis {
             if let Some((_, val)) = phi.incoming.iter().find(|(p, _)| *p == pred) {
-                out.push_str(&format!("{pad}v{} = v{};\n", phi.def.get(), val.get()));
+                out.push_str(&format!(
+                    "{pad}{} = {};\n",
+                    self.var_name(phi.def),
+                    self.var_name(*val)
+                ));
                 self.declared.insert(phi.def);
             }
         }
     }
 
-    fn emit_block_instrs(&mut self, b: BlockId, indent: usize, out: &mut String, from_idx: usize) {
+    fn emit_block_instrs<S: HirSink>(
+        &mut self,
+        b: BlockId,
+        indent: usize,
+        out: &mut S,
+        from_idx: usize,
+    ) {
         let Some(block) = self.mir.blocks.get(&b) else {
             return;
         };
@@ -606,6 +681,7 @@ impl<'a> Emitter<'a> {
                                 open_pos: 0,
                                 open_len: 0,
                                 open_pad: String::new(),
+                                open_line_idx: 0,
                             });
                         } else {
                             try_markers.push(format!(
@@ -640,7 +716,10 @@ impl<'a> Emitter<'a> {
                 // Intervening tries (opened after the target try, e.g.
                 // nested async ranges whose handler blocks interleave
                 // in layout order) close first, with their real handler
-                // regions when resolvable.
+                // regions when resolvable. Any downgraded marker is
+                // deferred until after `target_try` closes so it never
+                // lands inside the still-open `target_try {` brace.
+                let mut deferred_markers: Vec<String> = Vec::new();
                 while self.open_tries.len() > pos + 1 {
                     let inner = self.open_tries.pop().expect("len > pos+1");
                     let mut hstop = BTreeSet::new();
@@ -651,7 +730,29 @@ impl<'a> Emitter<'a> {
                     {
                         hstop.insert(join);
                     }
-                    self.emit_catch_for_try(&inner, indent, &hstop, out);
+                    let h = self.handler_blocks.get(&inner.range.try_index).copied();
+                    let can_emit_inline =
+                        h.is_some_and(|hb| !self.visited.contains(&hb) && !hstop.contains(&hb));
+                    if can_emit_inline {
+                        self.emit_catch_for_try(&inner, indent, &hstop, out);
+                    } else {
+                        let expected = format!("{}try {{\n", inner.open_pad);
+                        let replacement = format!(
+                            "{}/* try {} (pc+{:#x}..pc+{:#x}) */\n",
+                            inner.open_pad,
+                            inner.range.try_index,
+                            inner.range.start_pc_offset,
+                            inner.range.end_pc_offset
+                        );
+                        let _ = out.downgrade_line(
+                            inner.open_pos,
+                            inner.open_len,
+                            inner.open_line_idx,
+                            &expected,
+                            &replacement,
+                        );
+                        deferred_markers.push(format!("{pad}/* outer-try handler entry */\n"));
+                    }
                 }
                 let target_try = self.open_tries.pop().expect("pos < len");
                 // Only open a catch brace when the rest of this block
@@ -659,11 +760,28 @@ impl<'a> Emitter<'a> {
                 // already-printed `try {` line to a comment marker
                 // (Rule 20: never a bare `try { ... } /* catch */`).
                 if self.block_has_emittable_from(&block_clone, i, &inlined_defs) {
+                    if self.catch_close_after == Some(b) {
+                        let mark = self.catch_close_mark;
+                        self.close_tries_above(mark, indent, out);
+                        out.push_str(&format!("{pad}}}\n"));
+                        self.catch_close_after = None;
+                    }
                     out.push_str(&format!("{pad}}} catch (e, st) {{\n"));
+                    for m in deferred_markers {
+                        out.push_str(&m);
+                    }
                     self.catch_close_after = Some(b);
                     self.catch_close_mark = self.open_tries.len();
                 } else {
-                    Self::downgrade_open_try(&target_try, &pad, out);
+                    Self::downgrade_open_try_inner(
+                        &target_try,
+                        &pad,
+                        !self.open_tries.is_empty(),
+                        out,
+                    );
+                    for m in deferred_markers {
+                        out.push_str(&m);
+                    }
                 }
                 catch_opened_here = true;
             }
@@ -748,13 +866,14 @@ impl<'a> Emitter<'a> {
             }
             let expr_of =
                 |id: u64| self.expr_for(&block_clone, &inline, &inlined_defs, ValueId::new(id), 0);
-            if let Some(text) = crate::linear_dart::format_instr_idx(
+            if let Some(text) = crate::linear_dart::format_instr_ctx(
                 ins,
                 self.mir,
                 self.model,
                 self.fields,
                 &expr_of,
                 Some(&self.def_index),
+                self.emit_ctx,
             ) {
                 // Skip the trailing Branch/Return terminator instrs here;
                 // the region emitter renders control flow itself.
@@ -768,6 +887,14 @@ impl<'a> Emitter<'a> {
                 if !matches!(ins.op, MirOp::Return(_)) {
                     self.flush_pending_tries(indent, &pad, out);
                 }
+                // Plan v12: user comment pinned to this instruction address.
+                let text = match (ins.addr, self.emit_ctx.and_then(|c| c.overlay)) {
+                    (Some(a), Some(o)) => match o.comment(self.mir.func_id, a) {
+                        Some(c) => format!("{text} // {c}"),
+                        None => text,
+                    },
+                    _ => text,
+                };
                 out.push_str(&format!("{pad}{}\n", text.replace('\n', " ")));
                 if let Some(d) = ins.def {
                     self.declared.insert(d);
@@ -839,7 +966,7 @@ impl<'a> Emitter<'a> {
     /// the same join. Assumes the previous arm's `{` is open; does not
     /// emit the final closing brace (caller does).
     #[allow(clippy::too_many_arguments)]
-    fn emit_else_chain(
+    fn emit_else_chain<S: HirSink>(
         &mut self,
         mut bid: BlockId,
         mut pred: BlockId,
@@ -847,7 +974,7 @@ impl<'a> Emitter<'a> {
         stop: &BTreeSet<BlockId>,
         indent: usize,
         flow_structured: bool,
-        out: &mut String,
+        out: &mut S,
     ) {
         let pad = "  ".repeat(indent + 1);
         loop {
@@ -933,12 +1060,15 @@ impl<'a> Emitter<'a> {
 
     /// Print pending `try {` braces (in entry order) and move them to
     /// the open stack. Called just before an emitted statement line.
-    fn flush_pending_tries(&mut self, indent: usize, pad: &str, out: &mut String) {
+    fn flush_pending_tries<S: HirSink>(&mut self, indent: usize, pad: &str, out: &mut S) {
         let pending: Vec<TryOpen> = std::mem::take(&mut self.pending_tries);
         for mut t in pending {
             // Record the exact span of the printed opening line so a
             // later catch-less close can retract it in place (Rule 20).
             t.open_pos = out.len();
+            // Plan v12 Rule 24: line index of the opening line (= count
+            // of completed lines before it) for line-indexed sinks.
+            t.open_line_idx = out.current_line_idx();
             t.open_pad = pad.to_owned();
             out.push_str(&format!("{pad}try {{\n"));
             t.open_len = out.len() - t.open_pos;
@@ -961,33 +1091,47 @@ impl<'a> Emitter<'a> {
     /// and is closed (retracted or catch-closed) before `top` itself;
     /// retracting nested tries therefore never shifts `top.open_pos`,
     /// and parent tries sit strictly before it.
-    fn downgrade_open_try(top: &TryOpen, pad: &str, out: &mut String) {
+    #[cfg(test)]
+    fn downgrade_open_try<S: HirSink>(top: &TryOpen, pad: &str, out: &mut S) {
+        Self::downgrade_open_try_inner(top, pad, false, out);
+    }
+
+    fn downgrade_open_try_inner<S: HirSink>(
+        top: &TryOpen,
+        pad: &str,
+        outer_try_open: bool,
+        out: &mut S,
+    ) {
         let expected = format!("{}try {{\n", top.open_pad);
-        let span = top.open_pos..top.open_pos.saturating_add(top.open_len);
-        if top.open_len > 0
-            && span.end <= out.len()
-            && out.get(span.clone()).is_some_and(|s| s == expected)
-        {
-            let replacement = format!(
-                "{}/* try {} (pc+{:#x}..pc+{:#x}) */\n",
-                top.open_pad,
-                top.range.try_index,
-                top.range.start_pc_offset,
-                top.range.end_pc_offset
-            );
-            out.replace_range(span, &replacement);
+        let replacement = format!(
+            "{}/* try {} (pc+{:#x}..pc+{:#x}) */\n",
+            top.open_pad, top.range.try_index, top.range.start_pc_offset, top.range.end_pc_offset
+        );
+        // Sink-specific retraction (v12.2 #5): `StringSink` splices the
+        // recorded byte span (exact v11 semantics); `AnnotatedDocSink`
+        // replaces the tracked line at `open_line_idx` so no other
+        // line's offsets shift (Rule 24). No-op when the recorded line
+        // no longer matches `expected`.
+        let _ = out.downgrade_line(
+            top.open_pos,
+            top.open_len,
+            top.open_line_idx,
+            &expected,
+            &replacement,
+        );
+        // If an outer `try {` brace is still open, avoid emitting a
+        // standalone `/* catch (e, st) */` marker inside it.
+        if outer_try_open {
+            out.push_str(&format!("{pad}/* end try {} */\n", top.range.try_index));
+        } else {
+            out.push_str(&format!("{pad}/* catch (e, st) */\n"));
         }
-        // If the recorded span no longer matches (try flushed into a
-        // buffer that has since been discarded/re-emitted), the marker
-        // below still keeps the intent explicit; hir_verify Rule 13d
-        // will flag any opening line that survived.
-        out.push_str(&format!("{pad}/* catch (e, st) */\n"));
     }
 
     /// Close tries opened above `mark` on the stack (e.g. inside a
     /// handler region just emitted), innermost first, each with its own
     /// catch clause or comment fallback.
-    fn close_tries_above(&mut self, mark: usize, indent: usize, out: &mut String) {
+    fn close_tries_above<S: HirSink>(&mut self, mark: usize, indent: usize, out: &mut S) {
         while self.open_tries.len() > mark {
             let top = self.open_tries.pop().expect("len > mark");
             let mut stop = BTreeSet::new();
@@ -1008,12 +1152,12 @@ impl<'a> Emitter<'a> {
     /// `downgrade_open_try` (Plan v11, Rule 20 — never a bare
     /// `try { ... } /* catch (e, st) */`, and never the
     /// `} catch (e, st) { /* handler */ }` placeholder).
-    fn emit_catch_for_try(
+    fn emit_catch_for_try<S: HirSink>(
         &mut self,
         top: &TryOpen,
         indent: usize,
         stop: &BTreeSet<BlockId>,
-        out: &mut String,
+        out: &mut S,
     ) {
         let try_index = top.range.try_index;
         let pad = "  ".repeat(indent + 1);
@@ -1022,29 +1166,36 @@ impl<'a> Emitter<'a> {
         // the handler's first line flush them inside the catch.
         self.pending_tries.clear();
         let Some(h) = self.handler_blocks.get(&try_index).copied() else {
-            Self::downgrade_open_try(top, &pad, out);
+            Self::downgrade_open_try_inner(top, &pad, !self.open_tries.is_empty(), out);
             return;
         };
         if self.visited.contains(&h) {
             if self.emit_shared_handler_tail(try_index, indent, out) {
                 return;
             }
-            Self::downgrade_open_try(top, &pad, out);
+            Self::downgrade_open_try_inner(top, &pad, !self.open_tries.is_empty(), out);
             return;
         }
         if stop.contains(&h) {
-            Self::downgrade_open_try(top, &pad, out);
+            Self::downgrade_open_try_inner(top, &pad, !self.open_tries.is_empty(), out);
             return;
         }
         let mut tmp = String::new();
         let mark = self.open_tries.len();
         let saved_floor = self.try_floor;
         self.try_floor = mark;
-        self.emit_region(h, stop, indent, true, None, &mut tmp);
+        self.emit_region(
+            h,
+            stop,
+            indent,
+            true,
+            None,
+            &mut crate::doc::StringSink(&mut tmp),
+        );
         self.try_floor = saved_floor;
         // Tries opened inside the handler must close before this catch
         // does, or the catch's `}` would consume the inner try brace.
-        self.close_tries_above(mark, indent, &mut tmp);
+        self.close_tries_above(mark, indent, &mut crate::doc::StringSink(&mut tmp));
         self.pending_tries.clear();
         // Shared-handler shape: the handler region itself began by
         // closing this try (`} catch {` for a shared outer try, emitted
@@ -1063,7 +1214,7 @@ impl<'a> Emitter<'a> {
             // No executable handler body: retract the printed `try {`
             // line in `out` (the empty `tmp` is discarded) instead of
             // closing it with a bare `}` (Rule 20).
-            Self::downgrade_open_try(top, &pad, out);
+            Self::downgrade_open_try_inner(top, &pad, !self.open_tries.is_empty(), out);
         }
     }
 
@@ -1072,7 +1223,7 @@ impl<'a> Emitter<'a> {
     /// brace (`}`, `} else`, ...) so the try brace is never consumed by
     /// the construct's brace and `} catch` always matches a `Brace::Try`
     /// on top of the stack (Rule 19).
-    fn close_tries_deeper_than(&mut self, depth: usize, indent: usize, out: &mut String) {
+    fn close_tries_deeper_than<S: HirSink>(&mut self, depth: usize, indent: usize, out: &mut S) {
         while matches!(self.open_tries.last(), Some(t) if t.scope_depth > depth) {
             let top = self.open_tries.pop().expect("checked last");
             let mut stop = BTreeSet::new();
@@ -1092,11 +1243,11 @@ impl<'a> Emitter<'a> {
     /// (from the handler entry instruction to the block end) inside
     /// this try's catch instead of an empty placeholder. Returns false
     /// when no such shared tail exists.
-    fn emit_shared_handler_tail(
+    fn emit_shared_handler_tail<S: HirSink>(
         &mut self,
         try_index: i32,
         indent: usize,
-        out: &mut String,
+        out: &mut S,
     ) -> bool {
         let Some(h) = self.handler_blocks.get(&try_index).copied() else {
             return false;
@@ -1126,9 +1277,9 @@ impl<'a> Emitter<'a> {
         let mark = self.open_tries.len();
         let saved_floor = self.try_floor;
         self.try_floor = mark;
-        self.emit_block_instrs(h, indent, &mut tmp, from_idx);
+        self.emit_block_instrs(h, indent, &mut crate::doc::StringSink(&mut tmp), from_idx);
         self.try_floor = saved_floor;
-        self.close_tries_above(mark, indent, &mut tmp);
+        self.close_tries_above(mark, indent, &mut crate::doc::StringSink(&mut tmp));
         self.pending_tries.clear();
         if !text_has_executable(&tmp) {
             return false;
@@ -1143,12 +1294,12 @@ impl<'a> Emitter<'a> {
     /// emit `} catch (e, st) {`, the handler region (when not yet
     /// emitted), and the closing brace. Handler == current (fallthrough
     /// into catch) defers the close to after this block's instructions.
-    fn close_ranges_before(
+    fn close_ranges_before<S: HirSink>(
         &mut self,
         current: BlockId,
         stop: &BTreeSet<BlockId>,
         indent: usize,
-        out: &mut String,
+        out: &mut S,
     ) {
         let pad = "  ".repeat(indent + 1);
         let Some(first_addr) = self
@@ -1204,7 +1355,7 @@ impl<'a> Emitter<'a> {
                     self.catch_close_after = Some(current);
                     self.catch_close_mark = self.open_tries.len();
                 } else {
-                    Self::downgrade_open_try(&top, &pad, out);
+                    Self::downgrade_open_try_inner(&top, &pad, !self.open_tries.is_empty(), out);
                 }
                 break;
             }
@@ -1215,14 +1366,14 @@ impl<'a> Emitter<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_region(
+    fn emit_region<S: HirSink>(
         &mut self,
         start: BlockId,
         stop: &BTreeSet<BlockId>,
         indent: usize,
         entry_structured: bool,
         mut prev: Option<BlockId>,
-        out: &mut String,
+        out: &mut S,
     ) {
         let pad = "  ".repeat(indent + 1);
         let mut current = start;
@@ -1289,6 +1440,126 @@ impl<'a> Emitter<'a> {
                             out.push_str(&format!("{pad}goto L_{};\n", next.get()));
                         }
                         return;
+                    }
+                    // Dart CheckStackOverflow loop-header pattern: the natural
+                    // loop header contains only Phi/Nop (no emittable ops) and
+                    // falls through to a condition block branching into (body, exit).
+                    if !stop.contains(&next)
+                        && !self.visited.contains(&next)
+                        && let Some((_, members, _)) =
+                            self.loops.iter().find(|(h, _, _)| *h == current).cloned()
+                        && members.contains(&next)
+                        && next != current
+                        && !self.try_ranges_touch(current)
+                        && !self.try_ranges_touch(next)
+                    {
+                        let cur_inline = self.inline_map(block);
+                        let cur_effective = self.effective_inline(block, &cur_inline);
+                        let cur_empty = !self.block_has_emittable_from(block, 0, &cur_effective);
+                        if cur_empty
+                            && let Some(next_block) = self.mir.blocks.get(&next).cloned()
+                            && next_block.phis.is_empty()
+                            && let MirTerminator::Branch {
+                                then, otherwise, ..
+                            } = next_block.terminator
+                        {
+                            let body = [then, otherwise]
+                                .iter()
+                                .copied()
+                                .find(|s| members.contains(s) && *s != current && *s != next);
+                            let exit = [then, otherwise]
+                                .iter()
+                                .copied()
+                                .find(|s| !members.contains(s));
+                            if let (Some(body), Some(exit)) = (body, exit) {
+                                self.visited.insert(next);
+                                if flow_structured {
+                                    self.stats.structured_instructions +=
+                                        self.block_instr_count(next);
+                                }
+                                let n_inline = self.inline_map(&next_block);
+                                let n_effective = self.effective_inline(&next_block, &n_inline);
+                                let cond_clean =
+                                    !self.block_has_emittable_from(&next_block, 0, &n_effective);
+                                let mut body_stop = stop.clone();
+                                body_stop.insert(current);
+                                body_stop.insert(exit);
+                                DBG_WHILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if cond_clean {
+                                    let cond = edge_cond_text(
+                                        &next_block,
+                                        &next_block.terminator,
+                                        then == body,
+                                        &|id| {
+                                            self.expr_for(
+                                                &next_block,
+                                                &n_inline,
+                                                &n_effective,
+                                                ValueId::new(id),
+                                                0,
+                                            )
+                                        },
+                                    );
+                                    out.push_str(&format!("{pad}while ({cond}) {{\n"));
+                                    self.loop_stack.push((current, exit));
+                                    self.emit_region(
+                                        body,
+                                        &body_stop,
+                                        indent + 1,
+                                        true,
+                                        Some(next),
+                                        out,
+                                    );
+                                } else {
+                                    let body_pad = "  ".repeat(indent + 2);
+                                    out.push_str(&format!("{pad}while (true) {{\n"));
+                                    self.loop_stack.push((current, exit));
+                                    self.emit_block_instrs(next, indent + 1, out, 0);
+                                    let exit_cond = edge_cond_text(
+                                        &next_block,
+                                        &next_block.terminator,
+                                        then == exit,
+                                        &|id| {
+                                            self.expr_for(
+                                                &next_block,
+                                                &n_inline,
+                                                &n_effective,
+                                                ValueId::new(id),
+                                                0,
+                                            )
+                                        },
+                                    );
+                                    out.push_str(&format!("{body_pad}if ({exit_cond}) {{\n"));
+                                    self.emit_phi_assignments(exit, next, indent + 2, out);
+                                    out.push_str(&format!("{body_pad}  break;\n"));
+                                    out.push_str(&format!("{body_pad}}}\n"));
+                                    self.emit_region(
+                                        body,
+                                        &body_stop,
+                                        indent + 1,
+                                        true,
+                                        Some(next),
+                                        out,
+                                    );
+                                }
+                                self.loop_stack.pop();
+                                self.close_tries_deeper_than(indent, indent, out);
+                                out.push_str(&format!("{pad}}}\n"));
+                                if stop.contains(&exit) {
+                                    self.emit_phi_assignments(exit, next, indent, out);
+                                    return;
+                                }
+                                if !self.visited.contains(&exit) {
+                                    flow_structured = true;
+                                    prev = Some(next);
+                                    current = exit;
+                                    continue;
+                                }
+                                self.emit_phi_assignments(exit, next, indent, out);
+                                out.push_str(&format!("{pad}goto L_{};\n", exit.get()));
+                                return;
+                            }
+                        }
                     }
                     prev = Some(current);
                     current = next;
@@ -1811,6 +2082,49 @@ pub fn emit_hir_function_ex(
     f: Option<&fruitter_core::snapshot::FunctionInfo>,
     resolved: Option<&fruitter_core::provenance::AnnotatedName>,
 ) -> (String, HirStats, BTreeSet<BlockId>) {
+    emit_hir_function_ctx(mir, model, fields, f, resolved, None)
+}
+
+/// Plan v12 overlay-aware emission. `ctx == None` (or an all-`None`
+/// context) is byte-for-byte the v11 CLI rendering (Rule 21); the GUI
+/// passes its `EmitContext` so renames/comments apply at every site.
+/// Renders through `StringSink` (monomorphized to the v11 code path).
+pub fn emit_hir_function_ctx(
+    mir: &MirFunction,
+    model: Option<&SnapshotModel>,
+    fields: Option<&BTreeMap<String, fruitter_core::provenance::AnnotatedName>>,
+    f: Option<&fruitter_core::snapshot::FunctionInfo>,
+    resolved: Option<&fruitter_core::provenance::AnnotatedName>,
+    ctx: Option<&crate::doc::EmitContext>,
+) -> (String, HirStats, BTreeSet<BlockId>) {
+    emit_hir_function_sink(
+        mir,
+        model,
+        fields,
+        f,
+        resolved,
+        ctx,
+        crate::doc::StringSink(&mut String::new()),
+    )
+}
+
+/// Generic-sink emission core (v12.2 #5): the whole structurer drives
+/// `S: HirSink` with static dispatch. `StringSink` yields byte-for-byte
+/// v11 CLI output at 0% overhead (Rule 21); `AnnotatedDocSink` gives
+/// the GUI line-indexed retraction (Rule 24). Flat/scale-guard
+/// fallbacks return linear text directly and drop the sink unused.
+#[allow(clippy::too_many_arguments)]
+fn emit_hir_function_sink<S: HirSink>(
+    mir: &MirFunction,
+    model: Option<&SnapshotModel>,
+    fields: Option<&BTreeMap<String, fruitter_core::provenance::AnnotatedName>>,
+    f: Option<&fruitter_core::snapshot::FunctionInfo>,
+    resolved: Option<&fruitter_core::provenance::AnnotatedName>,
+    ctx: Option<&crate::doc::EmitContext>,
+    mut out: S,
+) -> (String, HirStats, BTreeSet<BlockId>) {
+    let ctx_opt = ctx
+        .filter(|c| c.overlay.is_some() || c.resolved_funcs.is_some() || c.return_types.is_some());
     let mut stats = HirStats {
         structured_instructions: 0,
         total_instructions: mir.instructions.len(),
@@ -1818,7 +2132,7 @@ pub fn emit_hir_function_ex(
     if mir.blocks.is_empty() {
         // Flat fallback (hand-built MIR): linear rendering, no structure claim.
         return (
-            crate::linear_dart::emit_mir_function(mir, f, model, fields, resolved),
+            crate::linear_dart::emit_mir_function_ctx(mir, f, model, fields, resolved, ctx_opt),
             stats,
             BTreeSet::new(),
         );
@@ -1834,7 +2148,7 @@ pub fn emit_hir_function_ex(
         );
         let emitted: BTreeSet<BlockId> = mir.blocks.keys().copied().collect();
         return (
-            crate::linear_dart::emit_mir_function(mir, f, model, fields, resolved),
+            crate::linear_dart::emit_mir_function_ctx(mir, f, model, fields, resolved, ctx_opt),
             stats,
             emitted,
         );
@@ -2088,8 +2402,8 @@ pub fn emit_hir_function_ex(
         catch_close_mark: 0,
         try_floor: 0,
         depth_bonus: 0,
+        emit_ctx: ctx_opt,
     };
-    let mut out = String::new();
     if let Some(f) = f {
         out.push_str(&format!(
             "// uri: {}\n// class: {}\n",
@@ -2108,7 +2422,27 @@ pub fn emit_hir_function_ex(
             ));
         }
     }
-    if let Some(a) = resolved {
+    // Plan v12: an overlay function rename wins over the analysis-layer
+    // name everywhere (comment + header); CLI path (`ctx_opt == None`)
+    // keeps the exact v11 bytes.
+    let overlay_func = ctx_opt
+        .and_then(|c| c.overlay)
+        .and_then(|o| o.func_name(mir.func_id))
+        .map(str::to_owned);
+    let effective_resolved: Option<fruitter_core::provenance::AnnotatedName> =
+        match (&overlay_func, resolved) {
+            (Some(n), Some(r)) => Some(fruitter_core::provenance::NameOverlay::applied(r, n)),
+            (Some(n), None) => Some(fruitter_core::provenance::AnnotatedName {
+                raw_name: mir.name.clone(),
+                resolved_name: n.clone(),
+                is_obfuscated: false,
+                provenance: fruitter_core::provenance::Provenance::UserRenamed,
+                score_millis: 1000,
+                hints: Vec::new(),
+            }),
+            (None, _) => None,
+        };
+    if let Some(a) = effective_resolved.as_ref().or(resolved) {
         out.push_str(&format!(
             "// symbol: {} -> {} [{:?}] score={:.3}\n",
             a.raw_name,
@@ -2117,7 +2451,8 @@ pub fn emit_hir_function_ex(
             a.score_millis as f32 / 1000.0
         ));
     }
-    out.push_str(&format!("\n/* 0x{:08x} */ {} {{\n", mir.addr, mir.name));
+    let header_name = overlay_func.as_deref().unwrap_or(&mir.name);
+    out.push_str(&format!("\n/* 0x{:08x} */ {} {{\n", mir.addr, header_name));
     let stop = BTreeSet::new();
     // Phi vars are declared once at the top and assigned on each
     // predecessor edge (Phase Q), so no raw `phi(...)` reaches the output.
@@ -2130,7 +2465,7 @@ pub fn emit_hir_function_ex(
         phi_defs.sort();
         phi_defs.dedup();
         for d in phi_defs {
-            out.push_str(&format!("  var v{};\n", d.get()));
+            out.push_str(&format!("  var {};\n", emitter.var_name(d)));
             emitter.declared.insert(d);
         }
     }
@@ -2192,7 +2527,35 @@ pub fn emit_hir_function_ex(
     out.push_str("}\n");
     stats.structured_instructions = emitter.stats.structured_instructions;
     let emitted = emitter.visited.clone();
-    (out, stats, emitted)
+    (out.finish(), stats, emitted)
+}
+
+/// Plan v12 GUI entry: render one function through an
+/// [`crate::doc::AnnotatedDocSink`] (v12.2 #5 — the emitter is generic
+/// over `HirSink`, so `try {` retraction targets `open_line_idx`
+/// directly) and convert to a line-indexed [`crate::doc::HirDocument`]
+/// with overlay-aware matching (`doc::build_document` formats its
+/// probe texts through `format_instr_ctx`/`local_display`). Per-
+/// function GUI-only work; the CLI path never touches this (Rule 21).
+pub fn emit_hir_function_annotated(
+    mir: &MirFunction,
+    model: Option<&SnapshotModel>,
+    fields: Option<&BTreeMap<String, fruitter_core::provenance::AnnotatedName>>,
+    f: Option<&fruitter_core::snapshot::FunctionInfo>,
+    resolved: Option<&fruitter_core::provenance::AnnotatedName>,
+    ctx: &crate::doc::EmitContext,
+) -> (crate::doc::HirDocument, HirStats, BTreeSet<BlockId>) {
+    let (text, stats, emitted) = emit_hir_function_sink(
+        mir,
+        model,
+        fields,
+        f,
+        resolved,
+        Some(ctx),
+        crate::doc::AnnotatedDocSink::new(),
+    );
+    let doc = crate::doc::build_document(&text, mir, model, fields, ctx);
+    (doc, stats, emitted)
 }
 
 /// (structured, total) instruction counts across all MIRs.
@@ -2241,6 +2604,89 @@ mod tests {
         assert!(
             stats.structured_instructions > 0,
             "expected structured coverage: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn overlay_renames_propagate_to_header_callsite_decl_and_comment() {
+        use fruitter_core::ids::ValueId;
+        use fruitter_core::mir::{MirBlock, MirInstr};
+        use fruitter_core::provenance::NameOverlay;
+        use fruitter_core::types::{DartType, Representation};
+        // Hand-built single-block MIR: v4 = 41; v5 = callee(v4); return v5.
+        let mk = |id: usize, op: MirOp, def: Option<u64>, uses: Vec<u64>| MirInstr {
+            id,
+            addr: Some(0x1000 + id as u64 * 4),
+            op,
+            def: def.map(ValueId::new),
+            uses: uses.into_iter().map(ValueId::new).collect(),
+            ty: DartType::bottom(),
+            repr: Representation::Unknown,
+        };
+        let ins = vec![
+            mk(0, MirOp::ConstInt { value: 41 }, Some(4), vec![]),
+            mk(
+                1,
+                MirOp::CallStatic {
+                    target: Some(FuncId::new(0x2000)),
+                    selector: "callee".into(),
+                    args: vec![ValueId::new(4)],
+                },
+                Some(5),
+                vec![4],
+            ),
+            mk(2, MirOp::Return(Some(ValueId::new(5))), None, vec![5]),
+        ];
+        let mut mir = MirFunction {
+            func_id: FuncId::new(0x1000),
+            addr: 0x1000,
+            name: "originalName".into(),
+            entry: BlockId::new(0),
+            params: Vec::new(),
+            blocks: BTreeMap::new(),
+            instructions: ins.clone(),
+            value_info: BTreeMap::new(),
+            owner_class_id: None,
+            this_value: None,
+            opaque_count: 0,
+            unresolved_reg_count: 0,
+        };
+        mir.blocks.insert(
+            BlockId::new(0),
+            MirBlock {
+                id: BlockId::new(0),
+                phis: Vec::new(),
+                instructions: ins,
+                terminator: MirTerminator::Return,
+            },
+        );
+        // CLI zero-regression contract: ctx=None == legacy entry point.
+        let (plain, _, _) = emit_hir_function_ex(&mir, None, None, None, None);
+        let (plain_ctx, _, _) = emit_hir_function_ctx(&mir, None, None, None, None, None);
+        assert_eq!(plain, plain_ctx);
+        // v4 is a single-use pure const: the CLI path inlines it.
+        assert!(plain.contains("callee((41))"), "{plain}");
+
+        let mut overlay = NameOverlay::new();
+        overlay.set_func(FuncId::new(0x1000), "renamedHere");
+        overlay.set_func(FuncId::new(0x2000), "renamedCallee");
+        overlay.set_local(FuncId::new(0x1000), ValueId::new(4), "answer");
+        overlay.set_comment(FuncId::new(0x1000), 0x1004, "hot path");
+        let ctx = crate::doc::EmitContext::new(&overlay);
+        let (text, _, _) = emit_hir_function_ctx(&mir, None, None, None, None, Some(&ctx));
+        assert!(text.contains("renamedHere {"), "header rename:\n{text}");
+        assert!(
+            text.contains("final answer = 41"),
+            "local decl rename:\n{text}"
+        );
+        assert!(
+            text.contains("renamedCallee(answer)"),
+            "call-site + use rename:\n{text}"
+        );
+        assert!(text.contains("// hot path"), "user comment:\n{text}");
+        assert!(
+            !text.contains("v4"),
+            "no stale v4 token may remain:\n{text}"
         );
     }
 
@@ -2386,17 +2832,22 @@ mod tests {
             open_pos,
             open_len: open_pad.len() + "try {\n".len(),
             open_pad: open_pad.to_owned(),
+            open_line_idx: 0,
         };
         let mut out = String::from("fn {\n  try {\n    try {\n    body;\n");
         let inner_pos = out.rfind("    try {\n").expect("inner try line");
         let inner = mk_top(1, inner_pos, "    ");
-        Emitter::downgrade_open_try(&inner, "    ", &mut out);
+        // v12.2 #5: the emitter is generic over `HirSink`; the CLI
+        // downgrade path drives a `StringSink` (byte-span retraction).
+        let mut sink = crate::doc::StringSink(&mut out);
+        Emitter::downgrade_open_try(&inner, "    ", &mut sink);
         // LIFO: the outer opening line keeps its recorded position.
         let outer_pos = out
             .find("  try {\n")
             .expect("outer try line survives inner retract");
         let outer = mk_top(0, outer_pos, "  ");
-        Emitter::downgrade_open_try(&outer, "  ", &mut out);
+        let mut sink = crate::doc::StringSink(&mut out);
+        Emitter::downgrade_open_try(&outer, "  ", &mut sink);
         assert!(!out.contains("try {"), "no bare try may remain:\n{out}");
         assert!(
             !out.contains("} /* catch"),
@@ -2434,5 +2885,58 @@ mod tests {
         let e = pure_expr(&ins, &|v| format!("v{}", v.get())).unwrap();
         assert!(e.contains("v1.field"), "{e}");
         let _ = format_instr;
+    }
+
+    #[test]
+    fn check_stack_overflow_loop_header_structures_as_while() {
+        use fruitter_core::lir::LirInstruction;
+        // Subcase A: empty loop header block (CheckStackOverflow) falls
+        // through to a clean condition block branching to (body, exit).
+        let lir_a = vec![
+            LirInstruction::new(0x10, "r0 = 0", vec![]),
+            LirInstruction::new(0x14, "r1 = 10", vec![]),
+            LirInstruction::new(0x18, "CheckStackOverflow", vec![]), // header
+            LirInstruction::new(0x1c, "cmp r0, r1", vec![]),         // cond block
+            LirInstruction::new(0x20, "b.ge #0x30", vec![]),
+            LirInstruction::new(0x24, "r2 = r0", vec![]),
+            LirInstruction::new(0x28, "add r0, r0, #1", vec![]),
+            LirInstruction::new(0x2c, "b #0x18", vec![]),
+            LirInstruction::new(0x30, "ret", vec![]),
+        ];
+        let mir_a = fruitter_core::mir::lift_lir(FuncId::new(0x10), 0x10, "loop_a", &lir_a);
+        let (text_a, _, emitted_a) = emit_hir_function_ex(&mir_a, None, None, None, None);
+        assert!(text_a.contains("while ("), "expected while loop:\n{text_a}");
+        assert!(!text_a.contains("goto "), "unexpected goto:\n{text_a}");
+        let errs_a = crate::hir_verify::verify_hir_output(&mir_a, &emitted_a, &text_a);
+        assert!(errs_a.is_empty(), "{errs_a:?}\n{text_a}");
+
+        // Subcase B: empty CheckStackOverflow header falls through/jumps to a
+        // separate condition block with an emittable call before branching
+        // (e.g. iterator.moveNext()).
+        let lir_b = vec![
+            LirInstruction::new(0x10, "r1 = \"iter\"", vec![]),
+            LirInstruction::new(0x14, "CheckStackOverflow", vec![]), // header
+            LirInstruction::new(0x18, "b #0x1c", vec![]),
+            LirInstruction::new(
+                0x1c,
+                "r0 = moveNext()",
+                vec!["bl #0x2000  ; Iterator::moveNext".to_owned()],
+            ),
+            LirInstruction::new(0x20, "cmp r0, #0", vec![]),
+            LirInstruction::new(0x24, "b.eq #0x30", vec![]),
+            LirInstruction::new(0x28, "StoreField: r1->field_8 = r0", vec![]),
+            LirInstruction::new(0x2c, "b #0x14", vec![]),
+            LirInstruction::new(0x30, "ret", vec![]),
+        ];
+        let mir_b = fruitter_core::mir::lift_lir(FuncId::new(0x10), 0x10, "loop_b", &lir_b);
+        let (text_b, _, emitted_b) = emit_hir_function_ex(&mir_b, None, None, None, None);
+        assert!(
+            text_b.contains("while (true)"),
+            "expected while (true) loop:\n{text_b}"
+        );
+        assert!(text_b.contains("break;"), "expected break:\n{text_b}");
+        assert!(!text_b.contains("goto "), "unexpected goto:\n{text_b}");
+        let errs_b = crate::hir_verify::verify_hir_output(&mir_b, &emitted_b, &text_b);
+        assert!(errs_b.is_empty(), "{errs_b:?}\n{text_b}");
     }
 }

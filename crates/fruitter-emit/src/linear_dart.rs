@@ -135,14 +135,9 @@ pub(crate) fn short_type(ty: &fruitter_core::types::DartType) -> String {
 /// True object byte offset for a raw tagged-pointer immediate
 /// (Phase T.3 catalog key space).
 pub(crate) fn normalized_byte_offset(offset: u32) -> i64 {
-    let signed = offset as i32;
-    if signed < 0 {
-        (signed + 1) as i64
-    } else if offset % 2 == 1 {
-        (offset + 1) as i64
-    } else {
-        offset as i64
-    }
+    // Plan v12: single source of truth lives in fruitter-core (shared with
+    // `NameOverlay` field keys); behavior identical to the former copy.
+    fruitter_core::provenance::normalized_byte_offset(offset)
 }
 
 /// Resolve a field offset to a renamed field, gated on the receiver's
@@ -219,6 +214,33 @@ pub(crate) fn mir_arg_text(
     }
 }
 
+/// Dart operator for a binary ARM64 arithmetic mnemonic, if one exists.
+pub(crate) fn arithmetic_binary_symbol(op: &str) -> Option<&str> {
+    match op {
+        "add" | "adds" => Some("+"),
+        "sub" | "subs" => Some("-"),
+        "mul" => Some("*"),
+        "and" | "ands" => Some("&"),
+        "orr" => Some("|"),
+        "eor" | "eors" => Some("^"),
+        "lsl" => Some("<<"),
+        "lsr" | "asr" => Some(">>"),
+        "sdiv" | "udiv" => Some("~/"),
+        "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => Some(op),
+        _ => None,
+    }
+}
+
+/// True when the arithmetic op renders as call-like `op(a, b)` (no
+/// Dart binary operator applies) — i.e. it is an ARM64 instruction
+/// that merely *looks* like a function call in the HIR.
+pub(crate) fn arithmetic_is_call_like(op: &str, arg_count: usize) -> bool {
+    if arg_count == 3 && matches!(op, "msub" | "madd") {
+        return false;
+    }
+    !(arg_count == 2 && arithmetic_binary_symbol(op).is_some())
+}
+
 /// Receiver class from inferred type info (ExactClass), if known.
 /// Phase T.3 completion: when the receiver is `this` — the
 /// `FpSlot(-8)` receiver param, possibly reached through copy-prop
@@ -240,7 +262,7 @@ pub(crate) fn def_index(
         .collect()
 }
 
-fn receiver_class_id(
+pub(crate) fn receiver_class_id(
     mir: &fruitter_core::mir::MirFunction,
     base: fruitter_core::ids::ValueId,
     def_idx: Option<&BTreeMap<fruitter_core::ids::ValueId, usize>>,
@@ -281,7 +303,7 @@ fn receiver_class_id(
     None
 }
 
-fn bare_selector(selector: &str) -> String {
+pub(crate) fn bare_selector(selector: &str) -> String {
     let last = selector.rsplit("::").next().unwrap_or(selector).trim();
     let last = last.split(' ').next().unwrap_or(last).trim();
     last.trim_end_matches(['<', '>']).to_owned()
@@ -308,6 +330,22 @@ pub(crate) fn format_instr_idx(
     fields: Option<&BTreeMap<String, fruitter_core::provenance::AnnotatedName>>,
     expr_of: &dyn Fn(u64) -> String,
     def_idx: Option<&BTreeMap<fruitter_core::ids::ValueId, usize>>,
+) -> Option<String> {
+    format_instr_ctx(ins, mir, model, fields, expr_of, def_idx, None)
+}
+
+/// Plan v12 overlay-aware variant: `ctx == None` is exactly the v11 CLI
+/// rendering (Rule 21); a GUI passes its `EmitContext` so function/class/
+/// field renames land at call sites, allocs and field accesses.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_instr_ctx(
+    ins: &fruitter_core::mir::MirInstr,
+    mir: &fruitter_core::mir::MirFunction,
+    model: Option<&SnapshotModel>,
+    fields: Option<&BTreeMap<String, fruitter_core::provenance::AnnotatedName>>,
+    expr_of: &dyn Fn(u64) -> String,
+    def_idx: Option<&BTreeMap<fruitter_core::ids::ValueId, usize>>,
+    ctx: Option<&crate::doc::EmitContext>,
 ) -> Option<String> {
     use fruitter_core::mir::MirOp;
     let v = |id: fruitter_core::ids::ValueId| expr_of(id.get());
@@ -399,20 +437,12 @@ pub(crate) fn format_instr_idx(
             let a: Vec<String> = args.iter().map(|x| mir_arg_text(x, expr_of)).collect();
             // ARM64 mnemonic -> Dart operator for binary forms (Phase O.1:
             // immediates are real operands now, e.g. `add(v12, 0x10)`).
-            let sym = match op.as_str() {
-                "add" | "adds" => Some("+"),
-                "sub" | "subs" => Some("-"),
-                "mul" | "madd" | "msub" => Some("*"),
-                "and" | "ands" => Some("&"),
-                "orr" => Some("|"),
-                "eor" | "eors" => Some("^"),
-                "lsl" => Some("<<"),
-                "lsr" | "asr" => Some(">>"),
-                "sdiv" | "udiv" => Some("~/"),
-                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => Some(op.as_str()),
-                _ => None,
-            };
-            if a.len() == 2
+            let sym = arithmetic_binary_symbol(op);
+            if op == "msub" && a.len() == 3 {
+                format!("{def_prefix}{} - ({} * {})", a[2], a[0], a[1])
+            } else if op == "madd" && a.len() == 3 {
+                format!("{def_prefix}{} + ({} * {})", a[2], a[0], a[1])
+            } else if a.len() == 2
                 && let Some(sym) = sym
             {
                 format!("{def_prefix}{} {sym} {}", a[0], a[1])
@@ -467,11 +497,14 @@ pub(crate) fn format_instr_idx(
         MirOp::LoadField { base, offset } => {
             let cid = receiver_class_id(mir, *base, def_idx);
             let catalog = model.map(|m| m.field_catalog.as_slice());
-            format!(
-                "{def_prefix}{}.{}",
-                v(*base),
-                field_display(*offset, cid, fields, catalog)
-            )
+            let fname = cid
+                .and_then(|c| {
+                    ctx.and_then(|x| x.overlay)
+                        .and_then(|o| o.field_name(c, *offset))
+                })
+                .map(str::to_owned)
+                .unwrap_or_else(|| field_display(*offset, cid, fields, catalog));
+            format!("{def_prefix}{}.{}", v(*base), fname)
         }
         MirOp::StoreField {
             base,
@@ -480,12 +513,14 @@ pub(crate) fn format_instr_idx(
         } => {
             let cid = receiver_class_id(mir, *base, def_idx);
             let catalog = model.map(|m| m.field_catalog.as_slice());
-            format!(
-                "{}.{} = {}",
-                v(*base),
-                field_display(*offset, cid, fields, catalog),
-                v(*value)
-            )
+            let fname = cid
+                .and_then(|c| {
+                    ctx.and_then(|x| x.overlay)
+                        .and_then(|o| o.field_name(c, *offset))
+                })
+                .map(str::to_owned)
+                .unwrap_or_else(|| field_display(*offset, cid, fields, catalog));
+            format!("{}.{} = {}", v(*base), fname, v(*value))
         }
         MirOp::ArrayLoad { base, index } => {
             format!("{def_prefix}{}[{}]", v(*base), v(*index))
@@ -494,19 +529,31 @@ pub(crate) fn format_instr_idx(
             format!("{}[{}] = {}", v(*base), v(*index), v(*value))
         }
         MirOp::AllocObject {
+            class_id,
             class_hint,
             fast_path_tlab,
             ..
         } => {
-            let hint = if class_hint.is_empty() {
-                "Object"
-            } else {
-                class_hint.as_str()
+            let hint_owned;
+            let hint = match (
+                class_id.and_then(|c| ctx.and_then(|x| x.overlay).and_then(|o| o.class_name(c))),
+                class_hint.is_empty(),
+            ) {
+                (Some(n), _) => {
+                    hint_owned = n.to_owned();
+                    hint_owned.as_str()
+                }
+                (None, true) => "Object",
+                (None, false) => class_hint.as_str(),
             };
             let tlab = if *fast_path_tlab { " /*tlab*/" } else { "" };
             format!("{def_prefix}new {hint}(){tlab}")
         }
-        MirOp::CallStatic { selector, args, .. } => {
+        MirOp::CallStatic {
+            target,
+            selector,
+            args,
+        } => {
             let sel = bare_selector(selector);
             // Statically-classified `[]`/`[]=` (Blutter notes make them
             // CallStatic): args layout is [receiver, key, value?].
@@ -521,8 +568,36 @@ pub(crate) fn format_instr_idx(
                 format!("{def_prefix}{rec}[{key}] = {val}")
             } else {
                 let a: Vec<String> = args.iter().map(|x| v(*x)).collect();
-                if sel.is_empty() || sel.contains(' ') || sel.contains('[') {
-                    format!("{def_prefix}call({})", a.join(", "))
+                // Plan v12: GUI overlay/resolved callee name wins over the
+                // raw selector at direct call sites.
+                let renamed = target.and_then(|t| ctx.and_then(|x| x.func_display(t)));
+                if let Some(name) = renamed {
+                    format!("{def_prefix}{name}({})", a.join(", "))
+                } else if sel.is_empty() || sel.contains(' ') || sel.contains('[') {
+                    // Plan v13 #1 (GUI path only, `ctx.is_some()`): DWARF
+                    // `sub_...` callees carry no selector, so the v11
+                    // anonymous `call(...)` would leave the HIR line with
+                    // no jumpable Func span. Fall back to the snapshot
+                    // raw name, then `sub_{addr:x}`. With `ctx.is_none()`
+                    // (CLI) the byte-exact v11 `call(...)` is preserved.
+                    let gui_name = if ctx.is_some() {
+                        target.and_then(|t| {
+                            let raw = model
+                                .and_then(|m| m.functions.get(&t))
+                                .map(|f| f.raw_name.as_str())
+                                .filter(|s| !s.is_empty());
+                            Some(match raw {
+                                Some(r) => r.to_owned(),
+                                None => format!("sub_{:x}", t.get()),
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    match gui_name {
+                        Some(name) => format!("{def_prefix}{name}({})", a.join(", ")),
+                        None => format!("{def_prefix}call({})", a.join(", ")),
+                    }
                 } else {
                     format!("{def_prefix}{sel}({})", a.join(", "))
                 }
@@ -656,6 +731,20 @@ pub fn emit_mir_function(
     fields: Option<&BTreeMap<String, fruitter_core::provenance::AnnotatedName>>,
     resolved: Option<&fruitter_core::provenance::AnnotatedName>,
 ) -> String {
+    emit_mir_function_ctx(mir, o, model, fields, resolved, None)
+}
+
+/// Overlay-aware variant of [`emit_mir_function`] (Plan v12): header name,
+/// local `v<id>` tokens (declaration + uses via `expr_of`), call targets,
+/// fields, classes and per-address user comments follow the overlay.
+pub fn emit_mir_function_ctx(
+    mir: &fruitter_core::mir::MirFunction,
+    o: Option<&FunctionInfo>,
+    model: Option<&SnapshotModel>,
+    fields: Option<&BTreeMap<String, fruitter_core::provenance::AnnotatedName>>,
+    resolved: Option<&fruitter_core::provenance::AnnotatedName>,
+    ctx: Option<&crate::doc::EmitContext>,
+) -> String {
     use fruitter_core::mir::MirOp;
     let mut out = String::new();
     if let Some(o) = o {
@@ -673,7 +762,12 @@ pub fn emit_mir_function(
             a.score_millis as f32 / 1000.0
         ));
     }
-    out.push_str(&format!("\n/* 0x{:08x} */ {} {{\n", mir.addr, mir.name));
+    let header_name = ctx
+        .and_then(|x| x.overlay)
+        .and_then(|o| o.func_name(mir.func_id))
+        .map(str::to_owned)
+        .unwrap_or_else(|| mir.name.clone());
+    out.push_str(&format!("\n/* 0x{:08x} */ {} {{\n", mir.addr, header_name));
     let targets: std::collections::BTreeSet<u64> = mir
         .instructions
         .iter()
@@ -690,17 +784,20 @@ pub fn emit_mir_function(
         if targets.contains(&addr) {
             out.push_str(&format!("L_{addr:x}:\n"));
         }
-        if let Some(text) = format_instr_idx(
-            ins,
-            mir,
-            model,
-            fields,
-            &|id| format!("v{id}"),
-            Some(&def_idx),
-        ) {
+        let expr_of = |id: u64| -> String {
+            ctx.and_then(|x| x.local_display(mir.func_id, fruitter_core::ids::ValueId::new(id)))
+                .unwrap_or_else(|| format!("v{id}"))
+        };
+        if let Some(text) = format_instr_ctx(ins, mir, model, fields, &expr_of, Some(&def_idx), ctx)
+        {
+            let comment = ctx
+                .and_then(|x| x.overlay)
+                .and_then(|o| o.comment(mir.func_id, addr));
+            let suffix = comment.map(|c| format!(" // {c}")).unwrap_or_default();
             out.push_str(&format!(
-                "  /* 0x{addr:08x} */ {}\n",
-                text.replace(['\n', '\r'], " ")
+                "  /* 0x{addr:08x} */ {}{}\n",
+                text.replace(['\n', '\r'], " "),
+                suffix
             ));
         }
     }
@@ -850,5 +947,45 @@ mod tests {
         };
         let text = format_instr(&ins, &mir, None, None, &|id| format!("v{id}")).unwrap();
         assert_eq!(text, "v1[v2] = v3;");
+    }
+
+    #[test]
+    fn msub_and_madd_render_ternary_expressions() {
+        use fruitter_core::ids::ValueId;
+        use fruitter_core::mir::{MirArg, MirFunction, MirInstr, MirOp};
+        let mir = MirFunction {
+            func_id: Default::default(),
+            addr: 0x1000,
+            name: "f".to_owned(),
+            entry: Default::default(),
+            params: Vec::new(),
+            blocks: BTreeMap::new(),
+            instructions: Vec::new(),
+            value_info: BTreeMap::new(),
+            owner_class_id: None,
+            this_value: None,
+            opaque_count: 0,
+            unresolved_reg_count: 0,
+        };
+        let msub = MirInstr {
+            id: 0,
+            addr: Some(0x1000),
+            op: MirOp::Arithmetic {
+                op: "msub".to_owned(),
+                args: vec![
+                    MirArg::Val(ValueId::new(4)),
+                    MirArg::Val(ValueId::new(2)),
+                    MirArg::Val(ValueId::new(1)),
+                ],
+            },
+            def: Some(ValueId::new(3)),
+            uses: vec![ValueId::new(4), ValueId::new(2), ValueId::new(1)],
+            ty: Default::default(),
+            repr: Default::default(),
+        };
+        let text = format_instr(&msub, &mir, None, None, &|id| format!("v{id}")).unwrap();
+        assert_eq!(text, "final v3 = v1 - (v4 * v2);");
+        assert!(!arithmetic_is_call_like("msub", 3));
+        assert!(!arithmetic_is_call_like("madd", 3));
     }
 }

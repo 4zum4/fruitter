@@ -20,7 +20,8 @@ pub mod verify;
 pub use cfg::{Block, Cfg, Terminator};
 pub use ids::*;
 pub use lir::{
-    CallKind, LirInstruction, LirOp, RegOrSlot, def_use, parse_reg_or_slot, split_operands,
+    CallKind, LirInstruction, LirOp, RegOrSlot, def_use, intern_table_len, parse_reg_or_slot,
+    prune_interned_text, split_operands,
 };
 pub use mir::{
     MirBlock, MirFunction, MirInstr, MirOp, MirPhi, MirTerminator, build_mir_from_ssa, lift_lir,

@@ -1,0 +1,21 @@
+[package]
+name = "fruitter-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless interactive session engine for the Fruitter desktop GUI (Plan v12): search/xref indexes, LRU function-view cache, undoable rename commands, CFG layout, project persistence. No GUI dependencies."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+rayon = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+bincode = { workspace = true }
+lz4_flex = { workspace = true }
+crc32fast = { workspace = true }
+fruitter-core = { workspace = true }
+fruitter-frontend = { workspace = true }
+fruitter-lifter = { workspace = true }
+fruitter-deobf = { workspace = true }
+fruitter-emit = { workspace = true }

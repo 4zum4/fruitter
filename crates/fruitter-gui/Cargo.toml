@@ -1,0 +1,19 @@
+[package]
+name = "fruitter-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fruitter desktop GUI (Plan v12): IDA-style CFG graph, side-by-side ASM+HIR, unified search, inline rename. Opt-in build (not a default workspace member)."
+
+[[bin]]
+name = "fruitter-gui"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.30", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.30"
+egui_dock = "0.15"
+rfd = "0.15"
+fruitter-core = { workspace = true }
+fruitter-emit = { workspace = true }
+fruitter-session = { path = "../fruitter-session" }

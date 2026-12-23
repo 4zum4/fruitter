@@ -631,6 +631,70 @@ pub fn build_mir_from_ssa(
                 let Some(ins) = lir.get(idx) else {
                     continue;
                 };
+                // External unconditional branch lowered as Terminator::Return
+                // by `var_program_from_lir`: emit CallStatic(target) + Return(call_def).
+                if matches!(mterm, MirTerminator::Return)
+                    && let LirOp::Branch {
+                        kind,
+                        target: Some(t),
+                    } = &ins.op
+                    && &**kind == "b"
+                {
+                    let r0_val = stmt.uses.first().copied().unwrap_or_else(|| {
+                        let v = ValueId::new(next_fresh);
+                        next_fresh += 1;
+                        const_instrs.push(MirInstr {
+                            id: 0,
+                            addr: None,
+                            op: MirOp::ConstNull,
+                            def: Some(v),
+                            uses: Vec::new(),
+                            ty: DartType::bottom(),
+                            repr: Representation::Unknown,
+                        });
+                        v
+                    });
+                    let ret_val = ValueId::new(next_fresh);
+                    next_fresh += 1;
+                    let call_args = if stack_writes.is_empty() {
+                        vec![r0_val]
+                    } else if stack_writes.values().all(|v| {
+                        ssa.def_block.get(v).is_some_and(|db| {
+                            *db == *block_id
+                                || program_dom.get(block_id).is_some_and(|s| s.contains(db))
+                        })
+                    }) {
+                        stack_writes.values().copied().collect()
+                    } else {
+                        vec![r0_val]
+                    };
+                    stack_writes.clear();
+                    block_instrs.push(MirInstr {
+                        id: next_id,
+                        addr: Some(ins.addr),
+                        op: MirOp::CallStatic {
+                            target: Some(FuncId::new(*t)),
+                            selector: String::new(),
+                            args: call_args.clone(),
+                        },
+                        def: Some(ret_val),
+                        uses: call_args,
+                        ty: DartType::bottom(),
+                        repr: Representation::Unknown,
+                    });
+                    next_id += 1;
+                    block_instrs.push(MirInstr {
+                        id: next_id,
+                        addr: Some(ins.addr),
+                        op: MirOp::Return(Some(ret_val)),
+                        def: None,
+                        uses: vec![ret_val],
+                        ty: DartType::bottom(),
+                        repr: Representation::Unknown,
+                    });
+                    next_id += 1;
+                    continue;
+                }
                 // Entry constants discovered while lowering THIS block must be
                 // in the entry block, not here: handled by pre-scanning below.
                 let (mut op, unresolved) = lower_op(
@@ -1210,6 +1274,20 @@ fn lower_op(
                 args,
             }
         }
+        LirOp::TernaryArith(t) => {
+            let mut args: Vec<MirArg> = Vec::new();
+            for raw in [&*t.lhs, &*t.rhs, &*t.acc] {
+                if let Some(a) =
+                    mir_arg(raw, &mut unresolved, const_values, const_instrs, next_fresh)
+                {
+                    args.push(a);
+                }
+            }
+            MirOp::Arithmetic {
+                op: t.op.to_string(),
+                args,
+            }
+        }
         LirOp::TypeArgs { value: note, .. } => MirOp::LoadPool {
             pool: ins
                 .pool_refs()
@@ -1358,36 +1436,36 @@ fn lower_op(
             const_instrs,
             next_fresh,
         )),
-        LirOp::SmiUntag(r) => MirOp::SmiUntag(resolve(
-            r,
+        LirOp::SmiUntag { src, .. } => MirOp::SmiUntag(resolve(
+            src,
             &mut unresolved,
             const_values,
             const_instrs,
             next_fresh,
         )),
-        LirOp::BoxInt64(r) => MirOp::BoxInt64(resolve(
-            r,
+        LirOp::BoxInt64 { src, .. } => MirOp::BoxInt64(resolve(
+            src,
             &mut unresolved,
             const_values,
             const_instrs,
             next_fresh,
         )),
-        LirOp::UnboxInt64(r) => MirOp::UnboxInt64(resolve(
-            r,
+        LirOp::UnboxInt64 { src, .. } => MirOp::UnboxInt64(resolve(
+            src,
             &mut unresolved,
             const_values,
             const_instrs,
             next_fresh,
         )),
-        LirOp::BoxDouble(r) => MirOp::BoxDouble(resolve(
-            r,
+        LirOp::BoxDouble { src, .. } => MirOp::BoxDouble(resolve(
+            src,
             &mut unresolved,
             const_values,
             const_instrs,
             next_fresh,
         )),
-        LirOp::UnboxDouble(r) => MirOp::UnboxDouble(resolve(
-            r,
+        LirOp::UnboxDouble { src, .. } => MirOp::UnboxDouble(resolve(
+            src,
             &mut unresolved,
             const_values,
             const_instrs,
@@ -1637,5 +1715,130 @@ mod tests {
                 assert_ne!(*receiver, ins.def);
             }
         }
+    }
+
+    #[test]
+    fn smi_untag_uses_source_and_raw_bl_redefines_r0() {
+        let lir = vec![
+            LirInstruction::new(0x10, "r0 = 42", vec![]),
+            LirInstruction::new(0x14, "r3 = LoadInt32Instr(r0)", vec![]),
+            LirInstruction::new(0x18, "bl #0x2000", vec!["bl #0x2000".to_owned()]),
+            LirInstruction::new(0x1c, "StoreField: r0->field_8 = r3", vec![]),
+            LirInstruction::new(0x20, "ret", vec![]),
+        ];
+        let mir = lift_lir(FuncId::new(0x10), 0x10, "f", &lir);
+        let const_def = mir
+            .instructions
+            .iter()
+            .find_map(|i| match i.op {
+                MirOp::ConstInt { value: 42 } => i.def,
+                _ => None,
+            })
+            .expect("const 42 def");
+        let (untag_def, untag_src) = mir
+            .instructions
+            .iter()
+            .find_map(|i| match i.op {
+                MirOp::SmiUntag(src) => Some((i.def, src)),
+                _ => None,
+            })
+            .expect("smi untag");
+        assert_eq!(untag_src, const_def, "SmiUntag must read source reg r0");
+        assert_ne!(untag_def, Some(const_def));
+
+        let call_def = mir
+            .instructions
+            .iter()
+            .find_map(|i| match &i.op {
+                MirOp::CallStatic {
+                    target: Some(t), ..
+                } if t.get() == 0x2000 => i.def,
+                _ => None,
+            })
+            .expect("raw bl call def");
+        let store_base = mir
+            .instructions
+            .iter()
+            .find_map(|i| match i.op {
+                MirOp::StoreField { base, .. } => Some(base),
+                _ => None,
+            })
+            .expect("store field base");
+        assert_eq!(
+            store_base, call_def,
+            "post-call use of r0 must read the call's def, not pre-call value"
+        );
+        assert_ne!(store_base, const_def);
+        assert!(
+            crate::verify::verify_mir(&mir).is_empty(),
+            "{:?}",
+            crate::verify::verify_mir(&mir)
+        );
+    }
+
+    #[test]
+    fn msub_lifts_three_inputs_and_tail_call_returns_phi() {
+        // 1. msub preserves all 3 input values.
+        let lir_msub = vec![
+            LirInstruction::new(0x10, "r1 = 10", vec![]),
+            LirInstruction::new(0x14, "r4 = 3", vec![]),
+            LirInstruction::new(0x18, "r2 = 2", vec![]),
+            LirInstruction::new(0x1c, "msub x3, x4, x2, x1", vec![]),
+            LirInstruction::new(0x20, "ret", vec![]),
+        ];
+        let mir_msub = lift_lir(FuncId::new(0x10), 0x10, "m", &lir_msub);
+        let msub_args = mir_msub
+            .instructions
+            .iter()
+            .find_map(|i| match &i.op {
+                MirOp::Arithmetic { op, args } if op == "msub" => Some(args.clone()),
+                _ => None,
+            })
+            .expect("msub op");
+        assert_eq!(msub_args.len(), 3, "{msub_args:?}");
+        assert!(crate::verify::verify_mir(&mir_msub).is_empty());
+
+        // 2. Async-style external tail-call after conditional branch produces
+        // a Phi for r0, a CallStatic to 0x9999, and Return(Some(call_def)).
+        let lir_tail = vec![
+            LirInstruction::new(0x10, "cmp x0, x1", vec![]),
+            LirInstruction::new(0x14, "b.ne #0x1c", vec![]),
+            LirInstruction::new(0x18, "r0 = \"empty\"", vec![]),
+            LirInstruction::new(0x1c, "b #0x9999", vec![]),
+        ];
+        let program = crate::ssa::var_program_from_lir(&lir_tail);
+        let ssa = crate::ssa::construct_ssa(&program);
+        let cfg = program.cfg();
+        let ssa_errs = crate::verify::verify_ssa(&cfg, &ssa);
+        assert!(ssa_errs.is_empty(), "SSA errs: {ssa_errs:?}");
+        let mir_tail = build_mir_from_ssa(FuncId::new(0x10), 0x10, "t", &lir_tail, &program, &ssa);
+        assert!(
+            mir_tail
+                .instructions
+                .iter()
+                .any(|i| matches!(i.op, MirOp::Phi { .. })),
+            "expected Phi for r0 before tail-call: {:?}",
+            mir_tail.instructions
+        );
+        let call_def = mir_tail
+            .instructions
+            .iter()
+            .find_map(|i| match &i.op {
+                MirOp::CallStatic {
+                    target: Some(t), ..
+                } if t.get() == 0x9999 => i.def,
+                _ => None,
+            })
+            .expect("tail-call CallStatic to 0x9999");
+        assert!(
+            mir_tail
+                .instructions
+                .iter()
+                .any(|i| matches!(i.op, MirOp::Return(Some(v)) if v == call_def)),
+            "expected Return(Some(call_def)): {:?}",
+            mir_tail.instructions
+        );
+        let mir_errs = crate::verify::verify_mir(&mir_tail);
+        assert!(mir_errs.is_empty(), "MIR errs: {mir_errs:?}");
     }
 }

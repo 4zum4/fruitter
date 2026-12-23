@@ -369,11 +369,39 @@ fn header_name(line: &str) -> Option<(String, bool)> {
         // Not a function header (e.g. a generic initializer).
     }
     let name_part = before[..open].trim();
+    if name_part.ends_with("<anonymous closure>") {
+        return Some(("<anonymous closure>".to_owned(), true));
+    }
+    let name_part = strip_trailing_type_params(name_part);
     let name = name_part.split_whitespace().last()?;
     if name.is_empty() || name.contains(['{', '}', '"']) {
         return None;
     }
     Some((name.to_owned(), t.starts_with("[closure]")))
+}
+
+/// Strip a balanced trailing `<...>` generic type parameter list from a
+/// method name (`_invokeMethod<T, Y1>` -> `_invokeMethod`).
+fn strip_trailing_type_params(s: &str) -> &str {
+    let t = s.trim_end();
+    if !t.ends_with('>') {
+        return t;
+    }
+    let mut depth = 0i32;
+    for (idx, ch) in t.char_indices().rev() {
+        match ch {
+            '>' => depth += 1,
+            '<' => {
+                depth -= 1;
+                if depth == 0 {
+                    let prefix = t[..idx].trim_end();
+                    return if prefix.is_empty() { t } else { prefix };
+                }
+            }
+            _ => {}
+        }
+    }
+    t
 }
 
 fn parse_asm_text(text: &str, model: &mut SnapshotModel) {
@@ -768,5 +796,17 @@ class Demo {
         assert_eq!(f.instructions.len(), 3);
         assert!(f.selector_calls.contains("invokeMethod"));
         assert!(f.callees.contains(&FuncId::new(0x2000)));
+    }
+
+    #[test]
+    fn header_name_handles_closures_and_generic_params() {
+        assert_eq!(
+            header_name("  [closure] dynamic <anonymous closure>(/* No info */) {"),
+            Some(("<anonymous closure>".to_owned(), true))
+        );
+        assert_eq!(
+            header_name("  Future<T> _invokeMethod<T, Y1>(/* No info */) {"),
+            Some(("_invokeMethod".to_owned(), false))
+        );
     }
 }

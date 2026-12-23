@@ -104,6 +104,19 @@ pub fn verify_hir_output(
     // a value whose declaration was inlined away everywhere (the original
     // v4/v5 bug) is still caught because it is declared nowhere.
     let cleaned = strip_comments_and_strings(hir_text);
+    let mut call_selectors: BTreeSet<&str> = BTreeSet::new();
+    for ins in &mir.instructions {
+        let sel = match &ins.op {
+            fruitter_core::mir::MirOp::CallStatic { selector, .. }
+            | fruitter_core::mir::MirOp::CallSwitchable { selector, .. } => selector.as_str(),
+            fruitter_core::mir::MirOp::CallDispatchTable { class_hint, .. } => class_hint.as_str(),
+            _ => continue,
+        };
+        if !sel.is_empty() {
+            call_selectors.insert(sel);
+            call_selectors.insert(sel.rsplit("::").next().unwrap_or(sel));
+        }
+    }
     let mut defined: BTreeSet<u64> = BTreeSet::new();
     for line in cleaned.lines() {
         if let Some(id) = final_def_token(line) {
@@ -119,7 +132,15 @@ pub fn verify_hir_output(
         if trimmed.ends_with('{') && !line.contains('(') && !line.contains('=') {
             continue;
         }
-        for (_pos, id) in value_tokens(line) {
+        let chars: Vec<char> = line.chars().collect();
+        for (pos, id) in value_tokens(line) {
+            let preceded_by_dot = pos > 0 && chars[pos - 1] == '.';
+            let tok = format!("v{id}");
+            let end = pos + tok.len();
+            let followed_by_paren = chars.get(end) == Some(&'(');
+            if preceded_by_dot || (followed_by_paren && call_selectors.contains(tok.as_str())) {
+                continue;
+            }
             if !defined.contains(&id) && reported_undefined.insert(id) {
                 errors.push(mk(
                     HirVerifyErrorKind::UndefinedValueRef,
@@ -779,6 +800,43 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == HirVerifyErrorKind::LeakedDebugDump),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn v_digits_call_selector_is_not_undefined_value_ref() {
+        let mut mir = sample_mir();
+        let next_id = mir.instructions.len();
+        mir.instructions.push(fruitter_core::mir::MirInstr {
+            id: next_id,
+            addr: Some(0x30),
+            def: None,
+            uses: vec![],
+            op: fruitter_core::mir::MirOp::CallStatic {
+                target: Some(FuncId::new(0x400)),
+                selector: "v1".to_owned(),
+                args: vec![],
+            },
+            ty: fruitter_core::types::DartType::bottom(),
+            repr: fruitter_core::types::Representation::Unknown,
+        });
+        let emitted: BTreeSet<BlockId> = mir.blocks.keys().copied().collect();
+        let text = "final v1 = v1();\nfinal v2 = v99;\n";
+        let errors = verify_hir_output(&mir, &emitted, text);
+        let undefs: Vec<&str> = errors
+            .iter()
+            .filter(|e| e.kind == HirVerifyErrorKind::UndefinedValueRef)
+            .map(|e| e.detail.as_str())
+            .collect();
+        assert_eq!(undefs, vec!["use of undefined v99"]);
+
+        let text_clean = "final v3 = v1();\nfinal v4 = obj.v4();\n";
+        let errors_clean = verify_hir_output(&mir, &emitted, text_clean);
+        assert!(
+            !errors_clean
+                .iter()
+                .any(|e| e.kind == HirVerifyErrorKind::UndefinedValueRef),
+            "{errors_clean:?}"
         );
     }
 }

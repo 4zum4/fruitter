@@ -187,6 +187,44 @@ fruitter eval --obf-map out/symbol_map.json --ground-truth path/to/plain_libapp.
 | `fruitter-deobf` | Classifier, ABI normalization, fuzzy fingerprint DB, JSON selector & anchor recovery, finite-lattice type inference, deterministic resolver, pairing |
 | `fruitter-emit` | Symbol map, report, gap audit, linear pseudo-Dart (`goto`) emitter, structured HIR emitter & verifier |
 | `fruitter-cli` | CLI binary (`analyze`, `inspect`, `siggen`, `sigmerge`, `audit-gaps`, `eval`) |
+| `fruitter-session` | Headless interactive engine for the GUI: unified search/xref indexes, LRU function-view cache with ASM↔HIR sync map, undoable rename commands, Sugiyama CFG layout, `.frproj.json` persistence, streaming lightweight deobf (in default workspace builds, fully testable headless) |
+| `fruitter-gui` | Desktop GUI binary (`eframe`/`egui`/`egui_dock`): IDA-style CFG graph, side-by-side ASM+HIR, command palette, inline rename. **Opt-in build** — excluded from `default-members` so headless CI never pulls OpenGL |
+
+---
+
+## Desktop GUI (optional)
+
+An IDA-style interactive front-end over the same analysis core — CLI output is unchanged (byte-for-byte) whether or not the GUI is built.
+
+```bash
+cargo build -p fruitter-gui --release
+# Windows: target\release\fruitter-gui.exe [path-to-libapp.so | app.frdb | project.frproj.json | blutter-dir]
+# Optional path argument opens an ELF, .frdb database, .frproj.json project, or Blutter dir directly.
+```
+
+Features:
+- **Fruitter Database (`.frdb`)**: IDA-style compressed binary database (`File → Open/Save Database`, `fruitter-gui app.frdb`) that reopens instantly with zero ELF re-parse or Capstone disassembly, works standalone even if the original `.so` is moved/deleted, preserves Auto-Deobf results + user overlay + bookmarks + last location, and saves asynchronously with a progress bar (`Ctrl+S` saves directly to the attached `.frdb`).
+- **Interactive Code & CFG Views**: Resizable `ASM | HIR` and `Graph | HIR` splitters (drag divider, double-click to reset), clean two-button mode toggle (`ASM + HIR` | `Graph`) with an on-demand HIR side panel via right-click in Graph, CFG Graph View (pan/zoom, colored branch/back/handler edges, LOD, minimap), and side-by-side ASM + HIR/Linear Dart with two-way click sync and double-click jump.
+- **Navigation, Search & Xrefs**: Persistent `Search Results` table (`Ctrl+K` / `Ctrl+Shift+F`, sortable columns, case-sensitive option, prefixes `f:` `s:` `c:` `d:` `a:`), quick palette (`Ctrl+P`), context-sensitive `Xrefs` panel (`X`, `[←]` history, independent of the active function, exact `[pp+...]` string load sites, `[heap]` pool twin resolution).
+- **Editing, Deobf & Exports**: Inline rename (`N`/`F2`) for functions/classes/fields/locals with undo/redo, comments (`;`), bookmarks (`Ctrl+D`), integrated streaming Auto-Deobf (no bulk MIRs retained, cancellable), `.frproj.json` project save/load (atomic writes), and exports (`symbol_map.json`, streaming async HIR directory export with cancel/progress, `ida_script.py`).
+- **Desktop Ergonomics**: Fast `on_exit` teardown with automatic dirty autosave, `1280×740` default viewport sized for 1080p@125% DPI, and event-driven rendering (~0% CPU/GPU while idle; `F12` shows repaints/sec).
+
+| Key | Action |
+|---|---|
+| `Space` | Toggle `ASM + HIR` ↔ `Graph` |
+| `N` / `F2` | Rename symbol/class/field/local at cursor |
+| `;` | Comment at current address |
+| `X` | Xrefs panel (Direct Callers/Callees vs Selector/Pool candidates) |
+| `G` | Jump to address/function |
+| `Ctrl+K` / `Ctrl+Shift+F` | Persistent Search Results table |
+| `Ctrl+P` | Quick search palette |
+| `Esc` / `Alt+Left` / `Alt+Right` | Back / forward navigation |
+| `F` | Fit graph to screen |
+| `Ctrl+D` | Toggle bookmark |
+| `Ctrl+Z` / `Ctrl+Y` / `Ctrl+S` | Undo / Redo / Save `.frdb` or `.frproj.json` |
+| `F12` | Diagnostics overlay |
+
+Env knobs: `FRUITTER_GUI_LOG=debug`, `FRUITTER_GRAPH_MAX_BLOCKS=<N>` (CFG scale guard, default 400).
 
 ---
 

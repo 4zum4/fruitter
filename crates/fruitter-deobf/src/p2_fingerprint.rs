@@ -36,6 +36,18 @@ pub struct Signature {
     /// call-graph shape fingerprint that is stable under renaming.
     #[serde(default)]
     pub callee_sizes: Vec<usize>,
+    /// Basic-block count of the LIR CFG (zero-SSA structural feature).
+    #[serde(default)]
+    pub cfg_blocks: u16,
+    /// Internal edge count of the LIR CFG (zero-SSA structural feature).
+    #[serde(default)]
+    pub cfg_edges: u16,
+    /// Distinct `"{uri}::{class}::{name}"` identities of direct callees.
+    #[serde(default)]
+    pub callee_identities: BTreeSet<String>,
+    /// Distinct `"{uri}::{class}::{name}"` identities of direct callers.
+    #[serde(default)]
+    pub caller_identities: BTreeSet<String>,
 }
 
 /// Build identity recorded in every DB. A DB produced by a different Dart VM
@@ -105,11 +117,62 @@ impl SignatureDb {
     /// source and SDK; it is a strong, independently checkable anchor.
     pub fn from_model(model: &SnapshotModel, paired: bool) -> Self {
         let mut groups: BTreeMap<(String, String), Vec<&FunctionInfo>> = BTreeMap::new();
+        let mut identity_by_id: BTreeMap<FuncId, String> = BTreeMap::new();
         for f in model.functions.values().filter(|f| !f.is_stub) {
             groups
                 .entry((f.library_uri.clone(), f.class_name.clone()))
                 .or_default()
                 .push(f);
+            if !f.raw_name.is_empty() && f.raw_name != "<anonymous closure>" && !f.is_closure {
+                identity_by_id.insert(
+                    f.id,
+                    format!("{}::{}::{}", f.library_uri, f.class_name, f.raw_name),
+                );
+            }
+        }
+        // Build source call graph (direct calls + cross-function tail-call branches).
+        let mut src_callees: BTreeMap<FuncId, BTreeSet<String>> = BTreeMap::new();
+        let mut src_callers: BTreeMap<FuncId, BTreeSet<String>> = BTreeMap::new();
+        for f in model.functions.values().filter(|f| !f.is_stub) {
+            let internal_addrs: std::collections::HashSet<u64> =
+                f.instructions.iter().map(|i| i.addr).collect();
+            let mut targets: BTreeSet<FuncId> = f.callees.iter().copied().collect();
+            for ins in &f.instructions {
+                match &ins.op {
+                    fruitter_core::lir::LirOp::Call(c) => {
+                        if let Some(t) = c.target {
+                            let tid = FuncId::new(t);
+                            if model.functions.contains_key(&tid) {
+                                targets.insert(tid);
+                            }
+                        }
+                    }
+                    fruitter_core::lir::LirOp::Branch {
+                        target: Some(t), ..
+                    } => {
+                        let tid = FuncId::new(*t);
+                        if tid != f.id
+                            && !internal_addrs.contains(t)
+                            && model.functions.contains_key(&tid)
+                        {
+                            targets.insert(tid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let src_ident = identity_by_id.get(&f.id);
+            for tid in targets {
+                if let Some(callee_ident) = identity_by_id.get(&tid) {
+                    src_callees
+                        .entry(f.id)
+                        .or_default()
+                        .insert(callee_ident.clone());
+                }
+                if let Some(si) = src_ident {
+                    src_callers.entry(tid).or_default().insert(si.clone());
+                }
+            }
         }
         let mut signatures = BTreeMap::new();
         let mut by_position = BTreeMap::new();
@@ -121,6 +184,7 @@ impl SignatureDb {
                     fnv1a(&format!("{uri}::{class}::{}::{}", f.raw_name, f.addr))
                 );
                 let (constants, selectors) = features(model, f);
+                let (cfg_blocks, cfg_edges) = cfg_shape(f);
                 signatures.insert(
                     id.clone(),
                     Signature {
@@ -134,6 +198,10 @@ impl SignatureDb {
                         instruction_count: f.instructions.len(),
                         op_bigrams: op_bigrams(f),
                         callee_sizes: callee_sizes(model, f),
+                        cfg_blocks,
+                        cfg_edges,
+                        callee_identities: src_callees.remove(&f.id).unwrap_or_default(),
+                        caller_identities: src_callers.remove(&f.id).unwrap_or_default(),
                     },
                 );
                 by_position.insert(position_key(&uri, &class, ordinal as u32), id);
@@ -682,7 +750,7 @@ pub fn features(model: &SnapshotModel, f: &FunctionInfo) -> (BTreeSet<String>, B
     (constants, f.selector_calls.clone())
 }
 
-fn op_kind(op: &fruitter_core::lir::LirOp) -> &'static str {
+pub(crate) fn op_kind(op: &fruitter_core::lir::LirOp) -> &'static str {
     use fruitter_core::lir::LirOp::*;
     match op {
         Raw => "Raw",
@@ -703,7 +771,7 @@ fn op_kind(op: &fruitter_core::lir::LirOp) -> &'static str {
         LocalStore { .. } => "LocalStore",
         DispatchLoad { .. } => "DispatchLoad",
         IndirectCall(_) => "IndirectCall",
-        Arithmetic { .. } => "Arithmetic",
+        Arithmetic { .. } | TernaryArith(_) => "Arithmetic",
         TypeArgs { .. } => "TypeArgs",
         LoadPool { .. } => "LoadPool",
         LoadClass { .. } => "LoadClass",
@@ -719,11 +787,11 @@ fn op_kind(op: &fruitter_core::lir::LirOp) -> &'static str {
         Branch { .. } => "Branch",
         Return => "Return",
         SmiTag(_) => "SmiTag",
-        SmiUntag(_) => "SmiUntag",
-        BoxInt64(_) => "BoxInt64",
-        UnboxInt64(_) => "UnboxInt64",
-        BoxDouble(_) => "BoxDouble",
-        UnboxDouble(_) => "UnboxDouble",
+        SmiUntag { .. } => "SmiUntag",
+        BoxInt64 { .. } => "BoxInt64",
+        UnboxInt64 { .. } => "UnboxInt64",
+        BoxDouble { .. } => "BoxDouble",
+        UnboxDouble { .. } => "UnboxDouble",
         WriteBarrier => "WriteBarrier",
         NullCheck(_) => "NullCheck",
         LoadStaticField { .. } => "LoadStaticField",
@@ -746,7 +814,56 @@ pub fn callee_sizes(model: &SnapshotModel, f: &FunctionInfo) -> Vec<usize> {
     sizes
 }
 
-fn multiset_jaccard_bp(a: &[usize], b: &[usize]) -> u32 {
+/// Fast zero-SSA CFG shape `(basic_blocks, internal_edges)` over LIR.
+pub fn cfg_shape(f: &FunctionInfo) -> (u16, u16) {
+    let lir = &f.instructions;
+    if lir.is_empty() {
+        return (0, 0);
+    }
+    let starts = fruitter_core::ssa::lir_block_starts(lir);
+    let addr_to_idx: BTreeMap<u64, usize> = lir
+        .iter()
+        .enumerate()
+        .map(|(i, ins)| (ins.addr, i))
+        .collect();
+    let mut edges = 0usize;
+    for (bi, _start) in starts.iter().enumerate() {
+        let end = starts.get(bi + 1).copied().unwrap_or(lir.len());
+        let has_next = bi + 1 < starts.len();
+        let last = &lir[end - 1];
+        match &last.op {
+            fruitter_core::lir::LirOp::Branch { kind, target } if &**kind == "b" => {
+                if let Some(t) = target
+                    && addr_to_idx.contains_key(t)
+                {
+                    edges += 1;
+                }
+            }
+            fruitter_core::lir::LirOp::Branch { target, .. } => {
+                if let Some(t) = target
+                    && addr_to_idx.contains_key(t)
+                {
+                    edges += 1;
+                }
+                if has_next {
+                    edges += 1;
+                }
+            }
+            fruitter_core::lir::LirOp::Return => {}
+            _ => {
+                if has_next {
+                    edges += 1;
+                }
+            }
+        }
+    }
+    (
+        starts.len().min(u16::MAX as usize) as u16,
+        edges.min(u16::MAX as usize) as u16,
+    )
+}
+
+pub(crate) fn multiset_jaccard_bp(a: &[usize], b: &[usize]) -> u32 {
     if a.is_empty() && b.is_empty() {
         return 0;
     }
@@ -791,7 +908,7 @@ pub fn op_bigrams(f: &FunctionInfo) -> BTreeSet<String> {
     out
 }
 
-fn weighted_jaccard_bp(a: &BTreeSet<String>, b: &BTreeSet<String>) -> u32 {
+pub(crate) fn weighted_jaccard_bp(a: &BTreeSet<String>, b: &BTreeSet<String>) -> u32 {
     if a.is_empty() && b.is_empty() {
         return 0;
     }
@@ -803,7 +920,11 @@ fn weighted_jaccard_bp(a: &BTreeSet<String>, b: &BTreeSet<String>) -> u32 {
 /// IDF-weighted Jaccard in basis points: rare constants (app-specific
 /// strings) dominate, ubiquitous ones (e.g. "null", common type names)
 /// barely count.
-fn idf_jaccard_bp(a: &BTreeSet<String>, b: &BTreeSet<String>, df: &BTreeMap<String, u32>) -> u32 {
+pub(crate) fn idf_jaccard_bp(
+    a: &BTreeSet<String>,
+    b: &BTreeSet<String>,
+    df: &BTreeMap<String, u32>,
+) -> u32 {
     fn weight(c: &str, df: &BTreeMap<String, u32>) -> u32 {
         let d = df.get(c).copied().unwrap_or(20);
         (10_000 / (d + 2)).max(50)
@@ -820,7 +941,7 @@ fn idf_jaccard_bp(a: &BTreeSet<String>, b: &BTreeSet<String>, df: &BTreeMap<Stri
     (inter * 10_000).checked_div(union).unwrap_or(0)
 }
 
-fn structural_bp(a: usize, b: usize) -> u32 {
+pub(crate) fn structural_bp(a: usize, b: usize) -> u32 {
     let max = a.max(b);
     if max == 0 {
         10_000

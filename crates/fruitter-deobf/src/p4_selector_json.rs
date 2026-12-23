@@ -501,6 +501,11 @@ impl Pass for SelectorJsonPass {
             }
         }
 
+        let is_non_json_kind = f.is_closure
+            || ["get:", "set:", "init:", "dyn:"]
+                .iter()
+                .any(|p| f.raw_name.starts_with(p));
+
         for (rec, pairs) in &get_groups {
             let distinct_keys: BTreeSet<&String> = pairs.iter().map(|(k, _)| k).collect();
             if distinct_keys.len() < self.min_json_keys {
@@ -518,15 +523,17 @@ impl Pass for SelectorJsonPass {
                     format!("[] with ConstString({key}) -> field store (receiver {rec})"),
                 ));
             }
-            votes.push(RenameVote::new(
-                SymbolKey::Function { addr: f.addr },
-                "fromJson",
-                Provenance::SelectorJsonKey {
-                    key: "[]".to_owned(),
-                },
-                to_millis(0.82),
-                format!("{} distinct [] keys -> field stores", distinct_keys.len()),
-            ));
+            if !is_non_json_kind {
+                votes.push(RenameVote::new(
+                    SymbolKey::Function { addr: f.addr },
+                    "fromJson",
+                    Provenance::SelectorJsonKey {
+                        key: "[]".to_owned(),
+                    },
+                    to_millis(0.82),
+                    format!("{} distinct [] keys -> field stores", distinct_keys.len()),
+                ));
+            }
         }
 
         for (rec, pairs) in &set_groups {
@@ -555,6 +562,7 @@ impl Pass for SelectorJsonPass {
             if !view.receiver_reaches_return(*rec) {
                 continue;
             }
+            let field_backed = pairs.iter().filter(|(_, off)| off.is_some()).count();
             for (key, off) in pairs {
                 if let Some(off) = off {
                     votes.push(RenameVote::new(
@@ -569,15 +577,26 @@ impl Pass for SelectorJsonPass {
                     ));
                 }
             }
-            votes.push(RenameVote::new(
-                SymbolKey::Function { addr: f.addr },
-                "toJson",
-                Provenance::SelectorJsonKey {
-                    key: "[]=".to_owned(),
-                },
-                to_millis(0.82),
-                format!("{} distinct []= keys", distinct_keys.len()),
-            ));
+            if !is_non_json_kind {
+                let score = if field_backed >= 1 {
+                    to_millis(0.82)
+                } else {
+                    // Generic map builder (no LoadField values): hint only.
+                    to_millis(0.65)
+                };
+                votes.push(RenameVote::new(
+                    SymbolKey::Function { addr: f.addr },
+                    "toJson",
+                    Provenance::SelectorJsonKey {
+                        key: "[]=".to_owned(),
+                    },
+                    score,
+                    format!(
+                        "{} distinct []= keys ({field_backed} field-backed)",
+                        distinct_keys.len()
+                    ),
+                ));
+            }
         }
 
         votes
@@ -721,6 +740,63 @@ mod tests {
         assert!(
             votes.iter().any(|v| v.candidate == "toJson"),
             "votes: {votes:?}"
+        );
+    }
+
+    #[test]
+    fn skips_getter_and_demotes_non_field_backed_tojson_map_builder() {
+        let mut m = SnapshotModel::default();
+        // Getter writing 3 keys: must NOT emit a toJson rename vote.
+        let mut getter = func(
+            0x5000,
+            &[
+                "r1 = _ConstMap len:3",
+                "r2 = \"a\"",
+                "LoadField: r3 = r5->field_7",
+                "r0 = []=()",
+                "r2 = \"b\"",
+                "LoadField: r3 = r5->field_8",
+                "r0 = []=()",
+                "r2 = \"c\"",
+                "LoadField: r3 = r5->field_9",
+                "r0 = []=()",
+                "ret",
+            ],
+        );
+        getter.raw_name = "get:aBc".to_owned();
+        m.functions.insert(getter.id, getter);
+        let g_votes = SelectorJsonPass::default().run_func(&m, FuncId::new(0x5000));
+        assert!(
+            !g_votes.iter().any(|v| v.candidate == "toJson"),
+            "getter must not vote toJson: {g_votes:?}"
+        );
+
+        // Non-field-backed map builder: hint only (< 750).
+        let builder = func(
+            0x6000,
+            &[
+                "r1 = _ConstMap len:3",
+                "r2 = \"col_a\"",
+                "r3 = \"va\"",
+                "r0 = []=()",
+                "r2 = \"col_b\"",
+                "r3 = \"vb\"",
+                "r0 = []=()",
+                "r2 = \"col_c\"",
+                "r3 = \"vc\"",
+                "r0 = []=()",
+                "ret",
+            ],
+        );
+        m.functions.insert(builder.id, builder);
+        let b_votes = SelectorJsonPass::default().run_func(&m, FuncId::new(0x6000));
+        let to_json = b_votes
+            .iter()
+            .find(|v| v.candidate == "toJson")
+            .expect("hint vote for map builder");
+        assert!(
+            to_json.score_millis < 750,
+            "non-field-backed map builder must be hint-only: {to_json:?}"
         );
     }
 }

@@ -168,7 +168,7 @@ pub fn var_program_from_lir(lir: &[crate::lir::LirInstruction]) -> VarProgram {
             LirOp::Branch { kind, target } if &**kind == "b" => match target {
                 Some(t) => block_of_addr(*t, &starts)
                     .map(Terminator::Fallthrough)
-                    .unwrap_or(Terminator::Unreachable),
+                    .unwrap_or(Terminator::Return),
                 None => Terminator::Unreachable,
             },
             LirOp::Branch {
@@ -178,7 +178,9 @@ pub fn var_program_from_lir(lir: &[crate::lir::LirInstruction]) -> VarProgram {
                     then,
                     otherwise: next.unwrap_or(id),
                 },
-                None => Terminator::Unreachable,
+                None => next
+                    .map(Terminator::Fallthrough)
+                    .unwrap_or(Terminator::Unreachable),
             },
             LirOp::Branch { .. } => Terminator::Unreachable,
             LirOp::Return => Terminator::Return,
@@ -189,6 +191,22 @@ pub fn var_program_from_lir(lir: &[crate::lir::LirInstruction]) -> VarProgram {
         let stmts: Vec<VarStmt> = (*start..end)
             .flat_map(|i| {
                 let ins = &lir[i];
+                // External unconditional branch = ARM64 tail-call: pass r0 so
+                // SSA inserts any needed Phi right before the tail-call.
+                if i == end - 1
+                    && let LirOp::Branch {
+                        kind,
+                        target: Some(t),
+                    } = &ins.op
+                    && &**kind == "b"
+                    && block_of_addr(*t, &starts).is_none()
+                {
+                    return vec![VarStmt {
+                        label: format!("i{i}"),
+                        def: None,
+                        uses: vec!["reg:0".to_owned()],
+                    }];
+                }
                 // Phase T.4: expand SetupParameters into one VarStmt per
                 // argument-shuffle pair so every FpSlot/param def survives
                 // SSA construction (previously only defs.first()).

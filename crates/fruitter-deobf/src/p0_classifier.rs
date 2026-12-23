@@ -50,6 +50,12 @@ pub fn is_obfuscated(name: &str) -> bool {
     if n.is_empty() || INVARIANT_NAMES.contains(&n) {
         return false;
     }
+    // DWARF-synthesized anonymous function names (`sub_<hex>`).
+    if n.strip_prefix("sub_")
+        .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return true;
+    }
     // Dart --obfuscate produces very short identifiers with *mixed* case
     // (wFb, rFb, Xgd, dNa) as well as lowercase ones (a, x1).
     if (1..=4).contains(&n.len())
@@ -129,5 +135,7 @@ mod tests {
         assert!(!is_obfuscated("[]"));
         assert!(!is_obfuscated("build"));
         assert!(!is_obfuscated("main"));
+        assert!(is_obfuscated("sub_1a2b3c"));
+        assert!(!is_obfuscated("subscribe"));
     }
 }

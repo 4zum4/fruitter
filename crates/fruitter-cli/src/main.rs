@@ -28,11 +28,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Analyze an obfuscated Blutter output directory.
+    /// Analyze a Dart AOT libapp.so or Blutter dump directory.
     Analyze {
         #[arg(long, required_unless_present = "elf", conflicts_with = "elf")]
         blutter: Option<PathBuf>,
-        /// Native libapp.so (Dart 3.11 AOT snapshot) instead of a Blutter dump.
+        /// Native libapp.so (Dart 3.11.0 / 3.6.2 AOT snapshot) instead of a Blutter dump.
         #[arg(long)]
         elf: Option<PathBuf>,
         #[arg(long)]
@@ -71,7 +71,7 @@ enum Command {
     Siggen {
         #[arg(long, required_unless_present = "elf", conflicts_with = "elf")]
         blutter: Option<PathBuf>,
-        /// Native libapp.so (Dart 3.11 AOT snapshot) instead of a Blutter dump.
+        /// Native libapp.so (Dart 3.11.0 / 3.6.2 AOT snapshot) instead of a Blutter dump.
         #[arg(long)]
         elf: Option<PathBuf>,
         #[arg(long)]

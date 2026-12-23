@@ -1,7 +1,7 @@
 //! Provenance and confidence bookkeeping. No name is ever emitted without a
 //! reason and a heuristic score.
 
-use crate::ids::{ClassId, FuncId};
+use crate::ids::{ClassId, FuncId, ValueId};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -37,6 +37,19 @@ pub enum Provenance {
     SdkCorpusMatch { sig_id: String, uri: String },
     /// Same-app paired match (`db.paired == true`): upper-bound evaluation only.
     PairedSameApp { uri: String },
+    /// BinDiff-style call-graph / class-guided iterative propagation from
+    /// high-confidence fingerprint anchors (`p2b_graph_propagate`).
+    GraphPropagated {
+        sig_id: String,
+        uri: String,
+        via: String,
+    },
+    /// User rename applied at the GUI/overlay layer only (Plan v12, Rule 24).
+    /// MUST stay last: the derived `Ord` order of every variant above is a
+    /// tie-breaker in the deterministic rename resolver, and this variant
+    /// never participates in `PassManager` voting — it only labels names
+    /// already resolved into `NameOverlay`.
+    UserRenamed,
 }
 
 impl Provenance {
@@ -51,6 +64,7 @@ impl Provenance {
             Self::PairedGroundTruth { .. } => 0.95,
             Self::PairedSameApp { .. } => 0.95,
             Self::SdkCorpusMatch { .. } => 0.88,
+            Self::GraphPropagated { .. } => 0.85,
             Self::SignatureDb { .. } => 0.88,
             Self::SelectorJsonKey { .. } => 0.86,
             Self::PlatformChannel { .. } => 0.84,
@@ -58,6 +72,7 @@ impl Provenance {
             Self::FuzzyFingerprint { .. } => 0.78,
             Self::TypeFlowInferred => 0.65,
             Self::StructuralFallback => 0.30,
+            Self::UserRenamed => 1.0,
         }
     }
 }
@@ -169,4 +184,275 @@ pub fn to_millis(score: f32) -> u32 {
         return 0;
     }
     (score.clamp(0.0, 1.0) * 1000.0).round() as u32
+}
+
+/// True object byte offset for a raw tagged-pointer immediate (Plan v12,
+/// Rule 24): heap pointers carry a +1 tag, so odd immediates address byte
+/// `offset + 1` and negative immediates wrap through the tag word.
+/// Single source of truth shared by `NameOverlay` keys and the emitters.
+pub fn normalized_byte_offset(offset: u32) -> i64 {
+    let signed = offset as i32;
+    if signed < 0 {
+        (signed + 1) as i64
+    } else if offset % 2 == 1 {
+        (offset + 1) as i64
+    } else {
+        offset as i64
+    }
+}
+
+/// Normalized field-overlay key component for a raw load/store offset.
+pub fn normalized_field_offset(offset: u32) -> u32 {
+    normalized_byte_offset(offset) as u32
+}
+
+/// User-editable name/comment overlay (Plan v12, Rules 22/24). Lives above
+/// the analysis layers: emitters consult it through `EmitContext`, the
+/// rename resolver and `hir_verify` never see it. `revision` bumps on every
+/// mutation so caches can tell stale renders apart without diffing maps.
+///
+/// Serde: JSON object keys must be strings, so tuple keys are encoded as
+/// `"<a>:<b>"` decimal pairs (deterministic, round-trippable).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NameOverlay {
+    pub funcs: std::collections::BTreeMap<FuncId, String>,
+    pub classes: std::collections::BTreeMap<ClassId, String>,
+    /// Keyed by `(ClassId, normalized_byte_offset)` — see
+    /// [`normalized_field_offset`]; always write via
+    /// [`NameOverlay::set_field`] / read via [`NameOverlay::field_name`].
+    pub fields: std::collections::BTreeMap<(ClassId, u32), String>,
+    pub locals: std::collections::BTreeMap<(FuncId, ValueId), String>,
+    pub comments: std::collections::BTreeMap<(FuncId, u64), String>,
+    pub revision: u64,
+}
+
+impl NameOverlay {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.funcs.is_empty()
+            && self.classes.is_empty()
+            && self.fields.is_empty()
+            && self.locals.is_empty()
+            && self.comments.is_empty()
+    }
+
+    fn set<K: Ord>(map: &mut std::collections::BTreeMap<K, String>, key: K, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return map.remove(&key).is_some();
+        }
+        match map.get(&key) {
+            Some(old) if old == name => false,
+            _ => {
+                map.insert(key, name.to_owned());
+                true
+            }
+        }
+    }
+
+    /// Insert/remove (`name == ""` clears) a function rename.
+    pub fn set_func(&mut self, id: FuncId, name: &str) -> bool {
+        let changed = Self::set(&mut self.funcs, id, name);
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
+    pub fn set_class(&mut self, id: ClassId, name: &str) -> bool {
+        let changed = Self::set(&mut self.classes, id, name);
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
+    /// `raw_offset` is the MIR load/store offset; stored normalized.
+    pub fn set_field(&mut self, id: ClassId, raw_offset: u32, name: &str) -> bool {
+        let changed = Self::set(
+            &mut self.fields,
+            (id, normalized_field_offset(raw_offset)),
+            name,
+        );
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
+    pub fn set_local(&mut self, func: FuncId, value: ValueId, name: &str) -> bool {
+        let changed = Self::set(&mut self.locals, (func, value), name);
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
+    pub fn set_comment(&mut self, func: FuncId, addr: u64, text: &str) -> bool {
+        let changed = Self::set(&mut self.comments, (func, addr), text);
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
+    pub fn func_name(&self, id: FuncId) -> Option<&str> {
+        self.funcs.get(&id).map(String::as_str)
+    }
+
+    pub fn class_name(&self, id: ClassId) -> Option<&str> {
+        self.classes.get(&id).map(String::as_str)
+    }
+
+    /// `raw_offset` is the MIR load/store offset (normalized internally).
+    pub fn field_name(&self, id: ClassId, raw_offset: u32) -> Option<&str> {
+        self.fields
+            .get(&(id, normalized_field_offset(raw_offset)))
+            .map(String::as_str)
+    }
+
+    pub fn local_name(&self, func: FuncId, value: ValueId) -> Option<&str> {
+        self.locals.get(&(func, value)).map(String::as_str)
+    }
+
+    pub fn comment(&self, func: FuncId, addr: u64) -> Option<&str> {
+        self.comments.get(&(func, addr)).map(String::as_str)
+    }
+
+    /// Overlay-applied copy of an [`AnnotatedName`] (provenance becomes
+    /// [`Provenance::UserRenamed`]); `None` when no overlay entry applies.
+    pub fn applied(name: &AnnotatedName, overlay_name: &str) -> AnnotatedName {
+        AnnotatedName {
+            raw_name: name.raw_name.clone(),
+            resolved_name: overlay_name.to_owned(),
+            is_obfuscated: name.is_obfuscated,
+            provenance: Provenance::UserRenamed,
+            score_millis: 1000,
+            hints: name.hints.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct NameOverlaySerde {
+    funcs: std::collections::BTreeMap<String, String>,
+    classes: std::collections::BTreeMap<String, String>,
+    fields: std::collections::BTreeMap<String, String>,
+    locals: std::collections::BTreeMap<String, String>,
+    comments: std::collections::BTreeMap<String, String>,
+    revision: u64,
+}
+
+impl Serialize for NameOverlay {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let conv = |pairs: Vec<(String, String)>| pairs.into_iter().collect();
+        NameOverlaySerde {
+            funcs: conv(
+                self.funcs
+                    .iter()
+                    .map(|(k, v)| (k.get().to_string(), v.clone()))
+                    .collect(),
+            ),
+            classes: conv(
+                self.classes
+                    .iter()
+                    .map(|(k, v)| (k.get().to_string(), v.clone()))
+                    .collect(),
+            ),
+            fields: conv(
+                self.fields
+                    .iter()
+                    .map(|((c, o), v)| (format!("{}:{}", c.get(), o), v.clone()))
+                    .collect(),
+            ),
+            locals: conv(
+                self.locals
+                    .iter()
+                    .map(|((f, v), s)| (format!("{}:{}", f.get(), v.get()), s.clone()))
+                    .collect(),
+            ),
+            comments: conv(
+                self.comments
+                    .iter()
+                    .map(|((f, a), s)| (format!("{}:{}", f.get(), a), s.clone()))
+                    .collect(),
+            ),
+            revision: self.revision,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for NameOverlay {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let raw = NameOverlaySerde::deserialize(deserializer)?;
+        let num = |s: &str, what: &str| -> Result<u64, D::Error> {
+            s.parse::<u64>()
+                .map_err(|_| D::Error::custom(format!("invalid {what} key {s:?}")))
+        };
+        let pair = |s: &str, what: &str| -> Result<(u64, u64), D::Error> {
+            let (a, b) = s
+                .split_once(':')
+                .ok_or_else(|| D::Error::custom(format!("invalid {what} key {s:?}")))?;
+            Ok((num(a, what)?, num(b, what)?))
+        };
+        let mut out = NameOverlay {
+            revision: raw.revision,
+            ..Default::default()
+        };
+        for (k, v) in raw.funcs {
+            out.funcs.insert(FuncId::new(num(&k, "func")?), v);
+        }
+        for (k, v) in raw.classes {
+            out.classes.insert(ClassId::new(num(&k, "class")?), v);
+        }
+        for (k, v) in raw.fields {
+            let (c, o) = pair(&k, "field")?;
+            out.fields.insert((ClassId::new(c), o as u32), v);
+        }
+        for (k, v) in raw.locals {
+            let (f, val) = pair(&k, "local")?;
+            out.locals.insert((FuncId::new(f), ValueId::new(val)), v);
+        }
+        for (k, v) in raw.comments {
+            let (f, a) = pair(&k, "comment")?;
+            out.comments.insert((FuncId::new(f), a), v);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_renamed_is_last_and_full_weight() {
+        // `Ord` tie-breaking for older variants must not move.
+        assert!(Provenance::UserRenamed > Provenance::PairedSameApp { uri: String::new() });
+        assert_eq!(Provenance::UserRenamed.base_weight(), 1.0);
+    }
+
+    #[test]
+    fn overlay_serde_roundtrip_and_revision() {
+        let mut o = NameOverlay::new();
+        assert!(o.set_func(FuncId::new(0x1000), "login"));
+        assert!(!o.set_func(FuncId::new(0x1000), "login")); // no-op: no bump
+        assert!(o.set_field(ClassId::new(7), 0x0d, "title")); // odd -> normalized 0xe
+        assert!(o.set_local(FuncId::new(0x1000), ValueId::new(3), "user"));
+        assert!(o.set_comment(FuncId::new(0x1000), 0x1010, "entry point"));
+        assert_eq!(o.revision, 4);
+        assert_eq!(o.field_name(ClassId::new(7), 0x0d), Some("title"));
+        assert_eq!(o.field_name(ClassId::new(7), 0x0e), Some("title"));
+        assert_eq!(o.field_name(ClassId::new(8), 0x0d), None);
+        let json = serde_json::to_string(&o).unwrap();
+        let back: NameOverlay = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, o);
+        assert!(o.set_func(FuncId::new(0x1000), "")); // clear
+        assert_eq!(o.func_name(FuncId::new(0x1000)), None);
+    }
 }

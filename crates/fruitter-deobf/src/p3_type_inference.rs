@@ -355,6 +355,100 @@ pub fn propagate_returns(
     conflicts.retain(|c| seen.insert((c.value_id.get(), c.reason.clone())));
 }
 
+/// Seed return type for one function from its `FunctionType` signature
+/// (Plan v12: GUI pre-seeds its per-function `return_types` map from
+/// `FunctionInfo.signature.result_type_name` at load time so single-function
+/// lifts match CLI `propagate_returns` quality without a full analysis).
+pub fn signature_return_type(
+    f: &fruitter_core::snapshot::FunctionInfo,
+    model: &fruitter_core::snapshot::SnapshotModel,
+) -> DartType {
+    let Some(sig) = &f.signature else {
+        return DartType::bottom();
+    };
+    let Some(name) = &sig.result_type_name else {
+        return DartType::bottom();
+    };
+    match name.as_str() {
+        "int" => DartType::primitive(PrimitiveKind::Int),
+        "double" => DartType::primitive(PrimitiveKind::Double),
+        "String" => DartType::primitive(PrimitiveKind::String),
+        "bool" => DartType::primitive(PrimitiveKind::Bool),
+        "Null" => DartType::primitive(PrimitiveKind::Null),
+        _ => model
+            .classes
+            .values()
+            .find(|c| &c.name == name)
+            .map(|c| DartType::exact_class(c.id))
+            .unwrap_or_else(DartType::bottom),
+    }
+}
+
+/// Pre-seeded `FuncId -> return type` map from signature metadata alone
+/// (no lifting; GUI Rule 22 quick-view parity).
+pub fn signature_return_types(
+    model: &fruitter_core::snapshot::SnapshotModel,
+) -> BTreeMap<fruitter_core::ids::FuncId, DartType> {
+    let mut out = BTreeMap::new();
+    for f in model.functions.values() {
+        let ty = signature_return_type(f, model);
+        if !matches!(ty.core, fruitter_core::types::CoreType::Bottom) {
+            out.insert(f.id, ty);
+        }
+    }
+    out
+}
+
+/// GUI single-function inference (Plan v12, Rule 22): local inference plus
+/// call-site joins against a precomputed `return_types` table (signature
+/// seeds, or the lightweight table from `analyze_lightweight`). Mirrors
+/// what `propagate_returns` would have done inter-procedurally, without
+/// needing every other function's MIR resident.
+pub fn infer_single_function_with_returns(
+    mir: &mut MirFunction,
+    model: &fruitter_core::snapshot::SnapshotModel,
+    hints: &BTreeMap<String, String>,
+    return_types: &BTreeMap<fruitter_core::ids::FuncId, DartType>,
+    conflicts: &mut Vec<TypeConflict>,
+) {
+    infer_with_classes(mir, hints, conflicts, &model.classes);
+    let mut touched = false;
+    for idx in 0..mir.instructions.len() {
+        let (target, def) = match &mir.instructions[idx].op {
+            MirOp::CallStatic { target, .. } => (*target, mir.instructions[idx].def),
+            _ => continue,
+        };
+        let (Some(t), Some(d)) = (target, def) else {
+            continue;
+        };
+        let Some(rt) = return_types.get(&t) else {
+            continue;
+        };
+        if matches!(rt.core, fruitter_core::types::CoreType::Bottom) {
+            continue;
+        }
+        let cur = mir
+            .value_info
+            .get(&d)
+            .map(|i| i.hard_type.clone())
+            .unwrap_or_else(|| mir.instructions[idx].ty.clone());
+        let joined =
+            join_with_hierarchy_diagnosed(&cur, rt, &model.classes, mir.func_id, d, conflicts);
+        if joined != cur {
+            mir.instructions[idx].ty = joined.clone();
+            let entry = mir.value_info.entry(d).or_default();
+            entry.hard_type = joined;
+            touched = true;
+        }
+    }
+    if touched {
+        mir.sync_blocks_from_flat();
+    }
+    // Dedup conflicts by (value, reason), matching infer/propagate.
+    let mut seen: BTreeSet<(u64, String)> = BTreeSet::new();
+    conflicts.retain(|c| seen.insert((c.value_id.get(), c.reason.clone())));
+}
+
 /// Program-wide field type synthesis keyed by `(class_hint, offset)`.
 pub fn field_types(mirs: &BTreeMap<String, MirFunction>) -> BTreeMap<String, DartType> {
     let mut by_def_op: BTreeMap<ValueId, String> = BTreeMap::new();
