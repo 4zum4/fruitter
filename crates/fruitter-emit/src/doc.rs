@@ -317,14 +317,15 @@ fn find_word(text: &str, needle: &str, from: usize) -> Option<Range<usize>> {
     }
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     let bytes = text.as_bytes();
+    let needle_bytes = needle.as_bytes();
     let mut i = from;
-    while i + needle.len() <= text.len() {
-        if text.is_char_boundary(i)
-            && &text[i..i + needle.len()] == needle
+    while i + needle_bytes.len() <= bytes.len() {
+        if &bytes[i..i + needle_bytes.len()] == needle_bytes
             && (i == 0 || !is_word(bytes[i - 1]))
-            && (i + needle.len() >= text.len() || !is_word(bytes[i + needle.len()]))
+            && (i + needle_bytes.len() >= bytes.len()
+                || !is_word(bytes[i + needle_bytes.len()]))
         {
-            return Some(i..i + needle.len());
+            return Some(i..i + needle_bytes.len());
         }
         i += 1;
     }
@@ -1210,6 +1211,25 @@ mod tests {
             "Closure pool load must emit Func span: {:?}",
             doc.lines[2].spans
         );
+    }
+
+    #[test]
+    fn find_word_handles_multibyte_utf8_without_panic() {
+        // `ị` is 3 bytes in UTF-8; slicing `&text[i..i + needle.len()]` at a
+        // non-char boundary used to panic on real Dart strings containing
+        // Vietnamese text or U+FFFD.
+        let text = "final s = 'T\u{1ecb}ch \u{fffd} verify';";
+        assert_eq!(
+            find_word(text, "verify", 0).map(|r| &text[r]),
+            Some("verify")
+        );
+        assert!(find_word(text, "missing", 0).is_none());
+        for i in 0..=text.len() {
+            let _ = find_word(text, "verify", i);
+            let _ = find_word(text, "T", i);
+        }
+        let only_multibyte = "\u{1ecb}\u{1ecb}\u{fffd}";
+        assert!(find_word(only_multibyte, "abc", 0).is_none());
     }
 
     /// Follow-up: call-like non-calls must be tagged as `Op` (explanatory
